@@ -632,48 +632,65 @@ class Backbone:
             p = net.xy
             order = sorted(net.links, key=lambda e: (-float(norm(p[e[0]] - p[e[1]])), e))[:44]
             for e in order:
-                a, b = unpack = p[e[0]], p[e[1]]
-                length = float(norm(b - a))
+                a, b = p[e[0]], p[e[1]]
+                vector = b - a
+                length = float(norm(vector))
                 if length < 2.4:
                     break
+                unit = vector / length
+                paths = []
                 if e not in cache:
-                    unit = (b - a) / length
                     normal = np.array([-unit[1], unit[0]])
                     cache[e] = {}
-                    offsets = [a + t * (b - a) + h * normal for t in (0.33, 0.50, 0.67)
-                               for h in (-1.36, -0.68, 0.68, 1.36) if abs(h) < 0.36 * length]
-                else:
-                    offsets = []
-                offsets.extend(self.pop.dense_points(0.5 * (a + b), uncovered, 2))
-                for point in offsets:
-                    point = np.round(np.clip(point, -30, 30), 8)
-                    key = tuple(point)
+                    paths.extend((a + t * vector + h * normal,) for t in (0.33, 0.50, 0.67)
+                                 for h in (-1.36, -0.68, 0.68, 1.36) if abs(h) < 0.36 * length)
+                    if length > 8.0:
+                        for left, right in ((0.23, 0.77), (0.33, 0.67)):
+                            for h in (-1.45, -0.95, -0.48, 0.48, 0.95, 1.45):
+                                offset = h * normal
+                                paths.append((a + left * vector + offset, a + right * vector + offset))
+                paths.extend((point,) for point in self.pop.dense_points(0.5 * (a + b), uncovered, 2))
+                for path in paths:
+                    points = np.round(np.clip(path, -30, 30), 8)
+                    key = tuple(map(tuple, points))
                     if key in cache[e]:
                         continue
-                    extra = float(norm(point - a) + norm(point - b)) - length
-                    if 0.012 < extra < min(1.12, 0.24 * length):
-                        hits = np.union1d(self.pop.hits(a, point), self.pop.hits(point, b))
-                        cache[e][key] = (extra, point, hits)
-                for extra, point, hits in cache[e].values():
+                    chain = np.vstack((a, points, b))
+                    steps = np.diff(chain, axis=0)
+                    extra = float(norm(steps).sum()) - length
+                    if len(points) == 2:
+                        if not (0.006 < extra <= 0.75) or np.min(steps @ unit) < 0.5:
+                            continue
+                    elif not 0.012 < extra < min(1.12, 0.24 * length):
+                        continue
+                    hits = np.unique(np.concatenate([self.pop.hits(x, y) for x, y in zip(chain, chain[1:])]))
+                    cache[e][key] = (extra, points, hits)
+                for extra, points, hits in cache[e].values():
                     mass = net.marginal(net.links[e], hits)
                     efficiency = min(mass, remaining) / (extra + 0.09)
                     if mass > 0.00028 and efficiency > 0.0021:
-                        candidates.append((efficiency, e, point))
+                        candidates.append((efficiency, e, points))
             accepted = False
-            for _, (u, v), point in sorted(candidates, key=lambda x: (-x[0], x[1]))[:24]:
+            for _, (u, v), points in sorted(candidates, key=lambda x: (-x[0], x[1]))[:24]:
                 other = net.links.keys() - {(u, v)}
                 es = np.asarray(sorted(other), dtype=np.intp).reshape(-1, 2)
                 p0 = np.asarray(p)
                 starts, ends = p0[es[:, 0]], p0[es[:, 1]]
-                if not (clearance(p[u], point, starts, ends) and clearance(point, p[v], starts, ends)):
-                    continue
-                r = net.append(point)
-                add = [(u, r), (v, r)]
-                if self.feasible(p, other | set(add)):
-                    net.edit([(u, v)], add)
-                    accepted = True
-                    break
-                net.undo_append()
+                chain = np.vstack((p[u], points, p[v]))
+                for a, b in zip(chain, chain[1:]):
+                    if not clearance(a, b, starts, ends):
+                        break
+                    starts = np.vstack((starts, a))
+                    ends = np.vstack((ends, b))
+                else:
+                    nodes = [u, *(net.append(point) for point in points), v]
+                    add = {edge(a, b) for a, b in zip(nodes, nodes[1:])}
+                    if self.feasible(p, other | add):
+                        net.edit([(u, v)], add)
+                        accepted = True
+                        break
+                    for _ in points:
+                        net.undo_append()
             if not accepted:
                 break
 
@@ -733,7 +750,7 @@ class Backbone:
             if saving < 0.035:
                 break
 
-    def polish_geometry(self, net, floor, sweeps):
+    def polish_geometry(self, net, floor, sweeps, spur_only=False):
         def leaf_goal(u, v):
             origin = net.xy[v]
             direction = net.xy[u] - origin
@@ -897,6 +914,9 @@ class Backbone:
         for sweep in range(sweeps):
             saved = 0.0
             vertices = [u for u in range(self.k, len(net.xy)) if net.adj[u]]
+            if spur_only:
+                vertices = [u for u in vertices if len(net.adj[u]) == 3
+                            and any(v >= self.k and len(net.adj[v]) == 1 for v in net.adj[u])]
             def priority(u):
                 points = np.asarray([net.xy[v] for v in sorted(net.adj[u])])
                 here = net.xy[u]
@@ -904,10 +924,12 @@ class Backbone:
                     return (-math.dist(here, points[0]), u)
                 goal = geometric_goal(points, here)
                 return (float(norm(points - goal).sum() - norm(points - here).sum()), u)
-            if sweep % 3 == 0:
+            if sweep % 3 == 0 or spur_only:
                 vertices.sort(key=priority)
             elif sweep % 3 == 1:
                 vertices.reverse()
+            if spur_only:
+                vertices = vertices[:24]
             for u in vertices:
                 ns = sorted(net.adj[u])
                 if not ns:
@@ -1006,6 +1028,8 @@ class Backbone:
                             break
                     if improved:
                         break
+            if spur_only:
+                continue
             if sweep % 2 == 0:
                 saved += relax_junction_pairs()
             if sweep % 2 == 0 and sweep + 1 < sweeps:
@@ -1284,20 +1308,34 @@ def cover(net, target):
         if not len(ids):
             break
         selected = {}
+        reserve = {}
         for offset, exponent in ((0.34, 1.0), (1.1, 0.77), (0.09, 1.0)):
             order = ids[top(gain[ids] / (distance[ids] + offset)**exponent, 135)]
+            ridges = []
             cells = set()
             for i in order:
-                cell = tuple(np.floor(centers[i] / 0.62).astype(int))
-                if cell not in cells:
+                point = centers[i]
+                if len(ridges) < 7 and all(math.dist(point, other) >= 1.85 for other in ridges):
+                    ridges.append(point)
                     selected[int(i)] = None
+                cell = tuple(np.floor(point / 0.62).astype(int))
+                if cell not in cells:
                     cells.add(cell)
-                if len(cells) >= 12:
+                    if len(cells) <= 7:
+                        selected[int(i)] = None
+                    elif len(cells) <= 24:
+                        reserve[int(i)] = None
+                if len(ridges) >= 7 and len(cells) >= 24:
                     break
         starts, ends = net.geometry()
+        vectors = ends - starts
+        sizes = norm(vectors)
         best = None
-        fallback = None
-        for i in selected:
+        preferred = len(selected)
+        selected.update(reserve)
+        for index, i in enumerate(selected):
+            if index == preferred and best is not None:
+                break
             a, b, _ = runs[nearest[i]]
             start = net.xy[a] + parameter[i] * (net.xy[b] - net.xy[a])
             unit = (centers[i] - start) / distance[i]
@@ -1308,22 +1346,35 @@ def cover(net, target):
             delta = net.pop.xy[h] - start
             arrive = np.maximum(0, delta @ unit - np.sqrt(np.maximum(0, R * R - cross(unit, delta)**2)))
             order = np.argsort(arrive, kind='stable')
-            lengths = np.minimum(distance[i], arrive[order] + 0.00022)
+            if distance[i] < 0.0151:
+                continue
+            lengths = np.clip(arrive[order] + 0.00022, 0.0151, distance[i])
             masses = np.cumsum(net.pop.w[h[order]])
             score = (np.minimum(masses, remaining) + 0.035 * np.maximum(0, masses - remaining)) / (lengths + 0.35)**0.94
-            score[lengths < 0.008] = -1
-            for j in top(score, 3):
-                if score[j] <= 0:
+            relative = starts - start
+            along = vectors @ unit
+            parallel = (sizes >= 0.10) & (np.abs(along) >= 0.94 * sizes)
+            positions = relative[parallel] @ unit
+            along = along[parallel]
+            lower = np.maximum(0, np.minimum(positions, positions + along))
+            upper = np.maximum(positions, positions + along)
+            lanes = cross(unit, relative[parallel])
+            slopes = cross(unit, vectors[parallel]) / along
+            for j in top(score, 4):
+                best_score = best[0] if best is not None else 0.0
+                if score[j] <= best_score:
                     break
-                end = np.clip(start + lengths[j] * unit, -30, 30)
-                cand = (float(score[j]), i, start, end)
-                if fallback is None or cand[0] > fallback[0]:
-                    fallback = cand
-                if score[j] > (best[0] if best is not None else 0) and clearance(start, end, starts, ends):
-                    best = cand
-                    break
-        if best is None:
-            best = fallback
+                length = lengths[j]
+                high = np.minimum(length, upper)
+                shared = np.maximum(0, high - lower)
+                separation = np.abs(lanes + slopes * (0.5 * (lower + high) - positions))
+                crowding = float(np.max(shared * np.maximum(0, 1 - separation / 1.85), initial=0))
+                merit = float(score[j]) / (1 + 0.34 * crowding / length)
+                if merit <= best_score:
+                    continue
+                end = np.clip(start + length * unit, -30, 30)
+                if clearance(start, end, starts, ends):
+                    best = (merit, i, start, end)
         if best is None:
             break
         _, i, start, end = best
@@ -1419,6 +1470,7 @@ def build_network(people, peaks, city=None):
             floor = min(net.mass, target)
             solver.prune(net, floor)
             solver.exchange(net, floor, 12 if index == 0 else 8)
+            solver.polish_geometry(net, floor, 1, spur_only=True)
             solver.relax(net, floor, 3)
             solver.prune(net, floor)
         xy, links = planarize(net.xy, net.links, k)
