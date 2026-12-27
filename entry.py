@@ -892,6 +892,284 @@ def bend_backbone_for_coverage(net, backbone, target, dmax, bmax, core):
             break
 
 
+
+
+def swap_backbone_edges(net, backbone, dmax, bmax, max_swaps=24):
+    """1-for-1 and 1-for-2 topological edge swaps on the backbone to eliminate historical MST legacy long edges."""
+    for _ in range(max_swaps):
+        p = np.asarray(net.xy)
+        edges_desc = sorted(
+            net.links.keys(),
+            key=lambda e: (-float(norm(p[e[0]] - p[e[1]])), e),
+        )
+        swapped = False
+        active = sorted({u for e in net.links for u in e})
+        if len(active) < 4:
+            break
+        act_arr = np.asarray(active, dtype=np.intp)
+        dist_mat = cdist(p[act_arr], p[act_arr])
+
+        for e in edges_desc[:35]:
+            if e not in net.links:
+                continue
+            u, v = e
+            old_len = float(norm(p[u] - p[v]))
+            if old_len < 2.0:
+                break
+            rem_links = set(net.links) - {e}
+            # Quick connectivity check
+            G = nx.Graph()
+            G.add_nodes_from(range(backbone.k))
+            G.add_edges_from(rem_links)
+            if not nx.is_connected(G):
+                comps = list(nx.connected_components(G))
+                if len(comps) != 2:
+                    continue
+                c0 = np.asarray(sorted(comps[0] & set(active)), dtype=np.intp)
+                c1 = np.asarray(sorted(comps[1] & set(active)), dtype=np.intp)
+                if not len(c0) or not len(c1):
+                    continue
+                sub_d = cdist(p[c0], p[c1])
+                flat = np.argsort(sub_d, axis=None)[:24]
+                cands = []
+                for fidx in flat:
+                    i0, i1 = divmod(int(fidx), len(c1))
+                    if sub_d[i0, i1] < old_len - 0.15:
+                        cands.append((float(sub_d[i0, i1]), int(c0[i0]), int(c1[i1])))
+            else:
+                # Removing e leaves graph connected, likely violates detour or creates bridges.
+                # Find shortest non-existing edges near endpoints or across newly created bridges.
+                bridges_after = list(nx.bridges(G))
+                cand_pairs = set()
+                # Pairs crossing new bridges (cut partitions)
+                if bridges_after:
+                    for bu, bv in bridges_after[:6]:
+                        G.remove_edge(bu, bv)
+                        left = nx.node_connected_component(G, bu)
+                        G.add_edge(bu, bv)
+                        c0 = np.asarray(sorted(left & set(active)), dtype=np.intp)
+                        c1 = np.asarray(sorted((set(active) - left)), dtype=np.intp)
+                        if len(c0) and len(c1):
+                            sd = cdist(p[c0], p[c1])
+                            for fidx in np.argsort(sd, axis=None)[:8]:
+                                i0, i1 = divmod(int(fidx), len(c1))
+                                a, b = int(c0[i0]), int(c1[i1])
+                                if sd[i0, i1] < old_len - 0.15 and edge(a, b) not in net.links and edge(a, b) != e:
+                                    cand_pairs.add((float(sd[i0, i1]), edge(a, b)))
+                # Also try short edges between 2-hop neighborhoods of u and v
+                nu = {u} | set(net.adj[u]) - {v}
+                nv = {v} | set(net.adj[v]) - {u}
+                for a in nu:
+                    for b in nv:
+                        if a == b:
+                            continue
+                        ab = edge(a, b)
+                        if ab in net.links or ab == e:
+                            continue
+                        L_ab = float(norm(p[a] - p[b]))
+                        if L_ab < old_len - 0.15:
+                            cand_pairs.add((L_ab, ab))
+                cands = [(l, ab[0], ab[1]) for l, ab in sorted(cand_pairs)[:20]]
+
+            best_swap = None
+            for new_len, a, b in cands:
+                if edge(a, b) in net.links or a == b:
+                    continue
+                if old_len - new_len < 0.15:
+                    continue
+                cand_links = rem_links | {edge(a, b)}
+                d, br, length, _, _, _ = backbone.stats(net.xy, cand_links)
+                if d <= dmax and br <= bmax * max(length, EPS):
+                    # Also check population bonus tie-break
+                    saving = old_len - new_len
+                    if best_swap is None or saving > best_swap[0]:
+                        best_swap = (saving, a, b)
+            if best_swap is not None:
+                _, a, b = best_swap
+                net.change([e], [edge(a, b)])
+                swapped = True
+                break
+        if not swapped:
+            break
+    # Re-planarize after swaps so any crossings become real junctions
+    xy, links = planarize(net.xy, net.links)
+    return Network(net.pop, xy, links)
+
+
+def bridge_spurs_to_prune_backbone(net, backbone, core, target, dmax, bmax, max_merges=18):
+    """Turn dead-end coverage spurs into dual-use chords that allow deleting much longer backbone edges!"""
+    floor = min(target, net.mass)
+    for _ in range(max_merges):
+        p = np.asarray(net.xy)
+        spur_nodes = [u for u in range(len(net.xy)) if u not in core and len(net.adj[u]) >= 1]
+        if not spur_nodes:
+            break
+        # Find candidate long edges on the backbone (candidate deletions)
+        long_edges = sorted(
+            [e for e in net.links if float(norm(p[e[0]] - p[e[1]])) >= 3.5],
+            key=lambda e: (-float(norm(p[e[0]] - p[e[1]])), e),
+        )[:25]
+        if not long_edges:
+            break
+
+        # Find short bridges from spur nodes to any non-adjacent node (prefer other components / distant graph distance)
+        active = sorted({u for e in net.links for u in e})
+        sn_arr = np.asarray(spur_nodes, dtype=np.intp)
+        ac_arr = np.asarray(active, dtype=np.intp)
+        D = cdist(p[sn_arr], p[ac_arr])
+
+        # Compute current graph distances between active nodes quickly
+        G = nx.Graph()
+        G.add_edges_from(net.links.keys())
+        for a, b in net.links.keys():
+            G[a][b]['w'] = float(norm(p[a] - p[b]))
+
+        short_chords = []
+        for idx_s, s in enumerate(spur_nodes):
+            order = np.argsort(D[idx_s])
+            cnt = 0
+            for idx_t in order:
+                t = int(ac_arr[idx_t])
+                if t == s or edge(s, t) in net.links:
+                    continue
+                L_st = float(D[idx_s, idx_t])
+                if L_st > 4.2 or L_st < 0.08:
+                    continue
+                try:
+                    gd = nx.shortest_path_length(G, s, t, weight='w')
+                except Exception:
+                    continue
+                if gd > max(2.2 * L_st, L_st + 4.0):
+                    short_chords.append((L_st, s, t, gd))
+                    cnt += 1
+                    if cnt >= 2:
+                        break
+        short_chords.sort(key=lambda x: (x[0] - 0.12 * x[3], x[0]))
+        merged = False
+        for L_st, s, t, _ in short_chords[:22]:
+            # Try adding (s, t) and deleting the longest redundant edge e with len(e) > L_st + 0.6
+            for e in long_edges:
+                L_e = float(norm(p[e[0]] - p[e[1]]))
+                if L_e <= L_st + 0.55:
+                    break
+                if e == edge(s, t):
+                    continue
+                # Fast coverage check before stats
+                old_hits = net.links[e]
+                lost_unique = old_hits[net.count[old_hits] == 1]
+                new_hits = net.pop.hits(p[s], p[t])
+                if len(lost_unique):
+                    really_lost = lost_unique[~np.isin(lost_unique, new_hits)]
+                    lost_m = float(net.pop.w[really_lost].sum()) if len(really_lost) else 0.0
+                else:
+                    lost_m = 0.0
+                gain_m = float(net.pop.w[new_hits[net.count[new_hits] == 0]].sum()) if len(new_hits) else 0.0
+                if net.mass - lost_m + gain_m + 1e-10 < floor:
+                    continue
+                cand_links = (set(net.links) - {e}) | {edge(s, t)}
+                d, br, length, _, _, _ = backbone.stats(net.xy, cand_links)
+                if d <= dmax and br <= bmax * max(length, EPS):
+                    if net.change([e], [edge(s, t)], floor):
+                        core.add(s)
+                        core.add(t)
+                        merged = True
+                        break
+            if merged:
+                break
+        if not merged:
+            break
+    return net
+
+
+def relax_full_graph(net, backbone, k, target, dmax, bmax, sweeps=3):
+    """Jointly relax ALL non-peak vertices (backbone junctions, bend points, and spur nodes)
+    while strictly maintaining coverage >= floor, detour <= dmax, and cut_off <= bmax.
+    """
+    floor = min(target, net.mass)
+    for _ in range(sweeps):
+        improved = 0.0
+        for u in range(k, len(net.xy)):
+            nbs = sorted(net.adj[u])
+            if not nbs:
+                continue
+            here = net.xy[u].copy()
+            pts = np.asarray([net.xy[v] for v in nbs])
+            remove = [edge(u, v) for v in nbs]
+
+            if len(nbs) == 1:
+                # Retract dead-end tip as far as coverage allows
+                lo, hi = 0.0, 1.0
+                best_pt = None
+                for _ in range(9):
+                    mid = 0.5 * (lo + hi)
+                    pt = pts[0] + mid * (here - pts[0])
+                    if net.change(remove, remove, floor, (u, pt)):
+                        best_pt = pt
+                        hi = mid
+                        # revert to test further? net.change already moved it; update here!
+                        here = pt
+                    else:
+                        lo = mid
+                if best_pt is not None:
+                    improved += float(norm(pts[0] - best_pt))
+                continue
+
+            if len(nbs) == 2:
+                a, b = nbs
+                old_l = float(norm(pts[0] - here) + norm(pts[1] - here))
+                direct_l = float(norm(pts[0] - pts[1]))
+                if old_l - direct_l < 0.012:
+                    continue
+                # First try complete straightening (delete u)
+                cand_links = (set(net.links) - set(remove)) | {edge(a, b)}
+                d, br, length, _, _, _ = backbone.stats(net.xy, cand_links)
+                if d <= dmax and br <= bmax * max(length, EPS):
+                    if net.change(remove, [edge(a, b)], floor):
+                        improved += (old_l - direct_l)
+                        continue
+                # Otherwise pull u partially toward chord midpoint
+                mid_ab = 0.5 * (pts[0] + pts[1])
+                for frac in (0.7, 0.4, 0.2):
+                    pt = np.clip(here + frac * (mid_ab - here), -30.0, 30.0)
+                    new_l = float(norm(pts[0] - pt) + norm(pts[1] - pt))
+                    if old_l - new_l < 0.012:
+                        continue
+                    old_xy = net.xy[u]
+                    net.xy[u] = pt
+                    d, br, length, _, _, _ = backbone.stats(net.xy, net.links)
+                    net.xy[u] = old_xy
+                    if d <= dmax and br <= bmax * max(length, EPS):
+                        if net.change(remove, remove, floor, (u, pt)):
+                            improved += (old_l - new_l)
+                            break
+                continue
+
+            # deg >= 3: pull toward Weiszfeld median
+            goal = median(pts, here, 18)
+            old_l = float(norm(pts - here).sum())
+            goal_l = float(norm(pts - goal).sum())
+            if old_l - goal_l < 0.018:
+                continue
+            for frac in (1.0, 0.6, 0.3):
+                pt = np.clip(here + frac * (goal - here), -30.0, 30.0)
+                if float(norm(pts - pt).min()) < 0.015:
+                    continue
+                new_l = float(norm(pts - pt).sum())
+                if old_l - new_l < 0.012:
+                    continue
+                old_xy = net.xy[u]
+                net.xy[u] = pt
+                d, br, length, _, _, _ = backbone.stats(net.xy, net.links)
+                net.xy[u] = old_xy
+                if d <= dmax and br <= bmax * max(length, EPS):
+                    if net.change(remove, remove, floor, (u, pt)):
+                        improved += (old_l - new_l)
+                        break
+        if improved < 0.08:
+            break
+    return net
+
+
 def build_network(people, peaks, city=None):
     city = {} if city is None else city
     p = np.clip(np.asarray(peaks, dtype=float).reshape(-1, 2), -30.0, 30.0)
@@ -923,6 +1201,7 @@ def build_network(people, peaks, city=None):
     for nodes, edges in candidates:
         net = backbone.augment(Network(population, nodes, edges))
         backbone.prune(net)
+        net = swap_backbone_edges(net, backbone, dmax, bmax, max_swaps=24)
         optimize_backbone_geometry(net, backbone, k, dmax, bmax, rounds=4)
         backbone.prune(net)
         d, b, length, _, _, _ = backbone.stats(net.xy, net.links)
@@ -935,12 +1214,14 @@ def build_network(people, peaks, city=None):
     bend_backbone_for_coverage(net, backbone, target, dmax, bmax, core)
     cover(net, min(target + 0.001, float(population.w.sum())), core)
     polish_spurs(net, core, target)
+    bridge_spurs_to_prune_backbone(net, backbone, core, target, dmax, bmax, max_merges=18)
     nodes, links = planarize(net.xy, net.links)
     final = Network(population, nodes, links)
     if final.mass + 1e-10 < min(target, net.mass):
         final = net
     backbone.prune(final, min(target, final.mass))
-    # Final non-peak relaxation across whole graph (keeping coverage & detour & bridge!)
+    relax_full_graph(final, backbone, k, target, dmax, bmax, sweeps=3)
+    backbone.prune(final, min(target, final.mass))
     used = set(range(k))
     for a, b in final.links:
         used.add(a)
