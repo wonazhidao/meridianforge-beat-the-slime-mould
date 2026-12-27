@@ -295,9 +295,20 @@ def start_tree(p, pop, discount):
     return planarize(net.xy, net.links, len(p))
 
 
-def start_ring(p):
+def start_ring(p, pop=None):
     n = len(p)
     d = cdist(p, p)
+    if pop is not None:
+        near = np.argsort(d, axis=1, kind='stable')[:, :min(n, 13)]
+        pairs = sorted({edge(i, int(j)) for i, row in enumerate(near) for j in row if i != j})
+        disks = [pop.hits(q, q) for q in p]
+        for a, b in pairs:
+            km = float(d[a, b])
+            hits = pop.hits(p[a], p[b])
+            interior = np.setdiff1d(hits, np.union1d(disks[a], disks[b]), assume_unique=True)
+            mass = float(pop.w[interior].sum())
+            reward = min(1.0, 390 * mass / (km + 0.7))
+            d[a, b] = d[b, a] = km * (1 - 0.36 * reward)
     best = math.inf, []
     for start in range(min(10, n)):
         tour, left = [start], set(range(n)) - {start}
@@ -607,7 +618,6 @@ class Backbone:
                 p = np.asarray(net.xy)
                 starts, ends = p[rest[:, 0]], p[rest[:, 1]]
                 low, high = 0.0, 1.0
-                cur_pt = here.copy()
                 for step in range(8 if len(ns) == 1 else 4):
                     fraction = 1.0 if step == 0 and len(ns) > 1 else (low + high) * 0.5
                     point = np.clip(here + fraction * (goal - here), -30.0, 30.0)
@@ -619,11 +629,10 @@ class Backbone:
                     if lengths.min() < 0.012 or not all(clearance(point, q, starts, ends) for q in points):
                         high = fraction
                         continue
-                    net.xy[u] = point
-                    okay = self.feasible(net.xy, net.links)
-                    net.xy[u] = cur_pt
+                    trial = list(net.xy)
+                    trial[u] = point
+                    okay = self.feasible(trial, net.links)
                     if okay and net.edit(old, old, floor, (u, point)):
-                        cur_pt = point.copy()
                         low = fraction
                         if len(ns) > 1:
                             break
@@ -633,7 +642,78 @@ class Backbone:
             if saving < 0.035:
                 break
 
+    def compress_pairs(self, net, floor, rounds):
+        for _ in range(rounds):
+            p = np.asarray(net.xy)
+            es = np.asarray(sorted(net.links), dtype=np.intp).reshape(-1, 2)
+            if len(es) < 3:
+                break
+            a, b = es.T
+            lengths = norm(p[a] - p[b])
+            _, _, _, _, _, bridges = self.stats(p, net.links)
+            pool = [tuple(map(int, es[i])) for i in top(lengths, len(es))
+                    if lengths[i] > 1.6 and tuple(es[i]) not in bridges][:32]
+            if len(pool) < 2:
+                break
+            sizes = {e: float(norm(p[e[0]] - p[e[1]])) for e in pool}
+            unique = {e: net.links[e][net.count[net.links[e]] == 1] for e in pool}
+            losses = {e: float(self.pop.w[unique[e]].sum()) for e in pool}
+            candidates = []
+            for e, f in combinations(pool, 2):
+                if max(sizes[e], sizes[f]) < 5.0:
+                    continue
+                endpoints = sorted(set(e + f))
+                required = set()
+                impossible = False
+                for u in endpoints:
+                    degree = len(net.adj[u]) - int(u in e) - int(u in f)
+                    if u < self.k and degree == 0:
+                        impossible = True
+                        break
+                    if degree == 1 and u < self.k:
+                        required.add(u)
+                if impossible or len(required) > 2:
+                    continue
+                for x, y in combinations(endpoints, 2):
+                    link = (x, y)
+                    if link in net.links or not required.issubset(link):
+                        continue
+                    km = float(norm(p[x] - p[y]))
+                    saving = sizes[e] + sizes[f] - km
+                    if km < 0.08 or saving < 0.32:
+                        continue
+                    merit = saving - 420 * (losses[e] + losses[f])
+                    candidates.append((-merit, -saving, e, f, link))
+            accepted = False
+            cache = {}
+            checks = 0
+            for _, _, e, f, link in sorted(candidates)[:160]:
+                x, y = link
+                if link not in cache:
+                    cache[link] = self.pop.hits(p[x], p[y])
+                hits = cache[link]
+                gain = float(self.pop.w[hits[net.count[hits] == 0]].sum())
+                shared = np.intersect1d(net.links[e], net.links[f], assume_unique=True)
+                shared = shared[net.count[shared] == 2]
+                lost = np.concatenate((unique[e], unique[f], shared))
+                lost = np.setdiff1d(lost, hits, assume_unique=True)
+                if net.mass + gain - float(self.pop.w[lost].sum()) < floor - 1e-11:
+                    continue
+                mask = ~(((a == e[0]) & (b == e[1])) | ((a == f[0]) & (b == f[1])))
+                if not clearance(p[x], p[y], p[a[mask]], p[b[mask]]):
+                    continue
+                trial = (net.links.keys() - {e, f}) | {link}
+                checks += 1
+                if self.feasible(p, trial) and net.edit((e, f), (link,), floor):
+                    accepted = True
+                    break
+                if checks >= 32:
+                    break
+            if not accepted:
+                break
+
     def exchange(self, net, floor, attempts):
+        self.compress_pairs(net, floor, 2 if attempts <= 3 else 3)
         for _ in range(attempts):
             p = np.asarray(net.xy)
             es = np.asarray(sorted(net.links), dtype=np.intp)
@@ -813,6 +893,9 @@ def build_network(people, peaks, city=None):
     bridge = 0.020 if real_b is None else max(0, min(0.020, real_b - 0.0152))
     solver = Backbone(p, pop, detour, bridge, target)
     seeds = [start_tree(p, pop, 0.43), start_tree(p, pop, 0.92), start_ring(p)]
+    weighted = start_ring(p, pop)
+    if weighted[1] != seeds[-1][1]:
+        seeds.append(weighted)
     alternatives = []
     for xy, links in seeds:
         net = solver.augment(Network(pop, xy, links))
@@ -823,7 +906,7 @@ def build_network(people, peaks, city=None):
     alternatives.sort(key=lambda item: item[0])
     best = None
     for index, (estimate, net) in enumerate(alternatives):
-        if index >= 2 and best is not None and best[0][0] <= EPS and estimate > alternatives[0][0] + 22:
+        if index >= 2 and best is not None and best[0][0] <= EPS and (index >= 3 or estimate > alternatives[0][0] + 22):
             break
         if solver.feasible(net.xy, net.links):
             solver.exchange(net, net.mass - 0.0015, 3)
