@@ -110,7 +110,7 @@ class Network:
         self.xy.pop()
         self.adj.pop()
 
-    def edit(self, remove, add, floor=-1, move=None):
+    def edit(self, remove, add, floor=-1, move=None, validate=None):
         gone = sorted(set(remove))
         removed = set(gone)
         added = sorted(e for e in {edge(a, b) for a, b in add if a != b}
@@ -133,7 +133,7 @@ class Network:
         for e, ids in hits_new:
             mass += float(weights[ids[counts[ids] == 0]].sum())
             counts[ids] += 1
-        if mass + 1e-11 < floor:
+        if mass + 1e-11 < floor or (validate is not None and not validate()):
             for _, ids in hits_new:
                 counts[ids] -= 1
             for e in gone:
@@ -300,7 +300,7 @@ def steiner_options(net):
             if min(dx, dy) < 0.08 or float(x @ y) <= -0.495 * dx * dy:
                 continue
             points = np.asarray([net.xy[u], net.xy[a], net.xy[b]])
-            s = median(points)
+            s = fermat_point(points)
             ds = norm(points - s)
             save = dx + dy - float(ds.sum())
             if save > 0.035 and ds.min() > 0.025:
@@ -583,8 +583,12 @@ class Backbone:
                     continue
                 if floor is not None and net.mass - loss < floor - 1e-11:
                     continue
-                if self.feasible(p, net.links.keys() - {e}):
-                    changed |= net.edit([e], [], -1 if floor is None else floor)
+                trial_links = net.links.keys() - {e}
+                if self.feasible(p, trial_links):
+                    if net.edit([e], [], -1 if floor is None else floor):
+                        changed = True
+                        if e not in bridges:
+                            _, _, _, _, _, bridges = self.stats(p, net.links)
             if not changed:
                 break
 
@@ -669,7 +673,7 @@ class Backbone:
                         if clean and self.feasible(net.xy, rest | set(add)) and net.edit(old, add, floor):
                             saving += before - km
                             continue
-                goal = median(points, here, 18) if len(ns) > 2 else project(here, points[0], points[-1])[1]
+                goal = geometric_goal(points, here)
                 if before - float(norm(points - goal).sum()) < 0.008:
                     continue
                 rest = np.asarray(sorted(net.links.keys() - set(old)), dtype=np.intp).reshape(-1, 2)
@@ -689,8 +693,8 @@ class Backbone:
                         continue
                     trial = list(net.xy)
                     trial[u] = point
-                    okay = self.feasible(trial, net.links)
-                    if okay and net.edit(old, old, floor, (u, point)):
+                    if net.edit(old, old, floor, (u, point),
+                                validate=lambda: self.feasible(trial, net.links)):
                         low = fraction
                         if len(ns) > 1:
                             break
@@ -701,18 +705,65 @@ class Backbone:
                 break
 
     def polish_geometry(self, net, floor, sweeps):
+        def leaf_goal(u, v):
+            origin = net.xy[v]
+            direction = net.xy[u] - origin
+            length = math.hypot(*direction)
+            if length < 0.016:
+                return origin
+            ids = net.links[edge(u, v)]
+            ids = ids[net.count[ids] == 1]
+            if not len(ids):
+                return origin
+            delta = self.pop.xy[ids] - origin
+            squared = np.einsum('ij,ij->i', delta, delta)
+            active = squared > R * R + 1e-12
+            if not active.any():
+                return origin
+            delta, squared = delta[active], squared[active]
+            unit = direction / length
+            angles = np.arctan2(cross(unit, delta), delta @ unit)
+            half = np.arcsin(np.minimum(1.0, R / np.sqrt(squared)))
+            lo = float(np.max(angles - half))
+            hi = float(np.min(angles + half))
+            if lo > hi + 1e-10:
+                return origin
+            normal = np.array([-unit[1], unit[0]])
+            def evaluate(theta):
+                ray = math.cos(theta) * unit + math.sin(theta) * normal
+                along = delta @ ray
+                disc = np.maximum(0.0, R * R - cross(ray, delta)**2)
+                distance = float(np.max(along - np.sqrt(disc)))
+                return max(0.0151, distance + 2e-7), ray
+            best_length, best_ray = evaluate(0.0)
+            for _ in range(13):
+                if hi - lo < 1e-7:
+                    break
+                left = (2 * lo + hi) / 3
+                right = (lo + 2 * hi) / 3
+                dl, rl = evaluate(left)
+                dr, rr = evaluate(right)
+                if dl < best_length:
+                    best_length, best_ray = dl, rl
+                if dr < best_length:
+                    best_length, best_ray = dr, rr
+                if dl <= dr:
+                    hi = right
+                else:
+                    lo = left
+            return np.clip(origin + best_length * best_ray, -30, 30)
+
         def attempt(old, add, move=None):
             removed = set(old)
-            fresh = sorted({edge(a, b) for a, b in add if a != b}
-                           - (net.links.keys() - removed))
             rest = net.links.keys() - removed
+            fresh = sorted({edge(a, b) for a, b in add if a != b} - rest)
             trial = list(net.xy)
             if move is not None:
                 trial[move[0]] = move[1]
             old_km = sum(math.dist(net.xy[a], net.xy[b]) for a, b in sorted(removed))
             new_km = sum(math.dist(trial[a], trial[b]) for a, b in fresh)
             saving = old_km - new_km
-            if saving <= 0.00015:
+            if saving <= 0.00005:
                 return 0.0
             if fresh:
                 es = np.asarray(sorted(rest), dtype=np.intp).reshape(-1, 2)
@@ -725,14 +776,23 @@ class Backbone:
                     for c, d in fresh[:i]:
                         if not clearance(trial[a], trial[b], coords[[c]], coords[[d]]):
                             return 0.0
-            if not self.feasible(trial, rest | set(fresh)):
-                return 0.0
-            return saving if net.edit(removed, fresh, floor, move) else 0.0
+            trial_links = net.links if move is not None and removed == set(fresh) else rest | set(fresh)
+            valid = lambda: self.feasible(trial, trial_links)
+            return saving if net.edit(removed, fresh, floor, move, validate=valid) else 0.0
 
         for sweep in range(sweeps):
             saved = 0.0
-            vertices = list(range(self.k, len(net.xy)))
-            if sweep % 2:
+            vertices = [u for u in range(self.k, len(net.xy)) if net.adj[u]]
+            def priority(u):
+                points = np.asarray([net.xy[v] for v in sorted(net.adj[u])])
+                here = net.xy[u]
+                if len(points) == 1:
+                    return (-math.dist(here, points[0]), u)
+                goal = geometric_goal(points, here)
+                return (float(norm(points - goal).sum() - norm(points - here).sum()), u)
+            if sweep % 3 == 0:
+                vertices.sort(key=priority)
+            elif sweep % 3 == 1:
                 vertices.reverse()
             for u in vertices:
                 ns = sorted(net.adj[u])
@@ -748,12 +808,12 @@ class Backbone:
                     if gain:
                         saved += gain
                         continue
-                elif sweep % 2 == 0:
+                else:
                     contractions = []
                     for v in ns:
                         add = [edge(v, w) for w in ns if w != v and edge(v, w) not in net.links]
                         cost = sum(math.dist(net.xy[a], net.xy[b]) for a, b in add)
-                        if cost < before - 0.00015:
+                        if cost < before - 0.00005:
                             contractions.append((cost, v, add))
                     contracted = False
                     for _, _, add in sorted(contractions):
@@ -764,20 +824,32 @@ class Backbone:
                             break
                     if contracted:
                         continue
-                goal = geometric_goal(points, cur_pt)
-                if before - float(norm(points - goal).sum()) <= 0.00015:
+                if len(ns) == 1:
+                    endpoint = leaf_goal(u, ns[0])
+                    if math.dist(endpoint, points[0]) < before - 0.00005:
+                        gain = attempt(old, old, (u, endpoint))
+                        if gain:
+                            saved += gain
+                            cur_pt = net.xy[u]
+                            before = math.dist(cur_pt, points[0])
+                    goal = points[0]
+                    if before <= 0.0151:
+                        continue
+                else:
+                    goal = geometric_goal(points, cur_pt)
+                if before - float(norm(points - goal).sum()) <= 0.00005:
                     continue
                 origin = cur_pt.copy()
                 direction = goal - origin
                 low, high = 0.0, 1.0
-                for step in range(9 if len(ns) == 1 else 7):
+                for step in range(9 if len(ns) == 1 else 8):
                     fraction = 1.0 if step == 0 and len(ns) > 1 else 0.5 * (low + high)
                     point = np.clip(origin + fraction * direction, -30, 30)
                     lengths = norm(points - point)
                     if lengths.min() < 0.015:
                         high = fraction
                         continue
-                    if float(norm(points - cur_pt).sum() - lengths.sum()) <= 0.00015:
+                    if float(norm(points - cur_pt).sum() - lengths.sum()) <= 0.00005:
                         break
                     gain = attempt(old, old, (u, point))
                     if gain:
@@ -788,7 +860,7 @@ class Backbone:
                             break
                     else:
                         high = fraction
-            if sweep in (0, 2, 4):
+            if sweep % 2 == 0 and sweep + 1 < sweeps:
                 options = []
                 for u, neighbors in enumerate(net.adj):
                     for a, b in combinations(sorted(neighbors), 2):
@@ -802,9 +874,9 @@ class Backbone:
                         point = fermat_point(points)
                         lengths = norm(points - point)
                         gain = dx + dy - float(lengths.sum())
-                        if gain > 0.002 and lengths.min() >= 0.015:
+                        if gain > 0.0005 and lengths.min() >= 0.015:
                             options.append((-gain, u, a, b, point))
-                for _, u, a, b, point in sorted(options, key=lambda item: item[:4])[:40]:
+                for _, u, a, b, point in sorted(options, key=lambda item: item[:4])[:48]:
                     old = [edge(u, a), edge(u, b)]
                     if any(e not in net.links for e in old):
                         continue
@@ -814,7 +886,7 @@ class Backbone:
                         saved += gain
                     else:
                         net.undo_append()
-            if saved < 0.001 and sweep >= 1:
+            if saved < 0.00025 and sweep >= 1:
                 break
 
     def compress_pairs(self, net, floor, rounds):
@@ -1117,9 +1189,10 @@ def build_network(people, peaks, city=None):
         polished = Network(pop, list(net.xy), sorted(net.links))
         floor = min(polished.mass, target)
         solver.prune(polished, floor, passes=2)
-        solver.relax(polished, floor, 6, polish=True)
+        solver.relax(polished, floor, 7, polish=True)
         solver.prune(polished, floor, passes=3)
-        solver.relax(polished, floor, 2, polish=True)
+        solver.relax(polished, floor, 3, polish=True)
+        solver.prune(polished, floor, passes=2)
         rebuilt = Network(pop, list(polished.xy), sorted(polished.links))
         if (np.array_equal(rebuilt.count, polished.count)
                 and abs(rebuilt.mass - polished.mass) <= 1e-9):
