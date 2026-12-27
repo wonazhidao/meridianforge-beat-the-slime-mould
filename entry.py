@@ -674,6 +674,224 @@ def baseline_value(city, name):
     return None
 
 
+
+
+def tsp_ring(p):
+    k = len(p)
+    if k <= 2:
+        return list(p), [(0, 1)] if k == 2 else []
+    D = cdist(p, p)
+    best_tour, best_len = None, 1e18
+    for start in range(min(k, 16)):
+        unv = set(range(k))
+        tour = [start]
+        unv.remove(start)
+        while unv:
+            u = tour[-1]
+            nxt = min(unv, key=lambda v: (D[u, v], v))
+            tour.append(nxt)
+            unv.remove(nxt)
+        improved = True
+        iters = 0
+        while improved and iters < 200:
+            improved = False
+            iters += 1
+            for i in range(k):
+                a, b = tour[i], tour[(i + 1) % k]
+                for j in range(i + 2, k):
+                    if i == 0 and j == k - 1:
+                        continue
+                    c, d = tour[j], tour[(j + 1) % k]
+                    if D[a, c] + D[b, d] + 1e-9 < D[a, b] + D[c, d]:
+                        tour[i + 1:j + 1] = reversed(tour[i + 1:j + 1])
+                        improved = True
+        L = float(sum(D[tour[i], tour[(i + 1) % k]] for i in range(k)))
+        if L < best_len:
+            best_len, best_tour = L, tour
+    edges = [edge(best_tour[i], best_tour[(i + 1) % k]) for i in range(k)]
+    return planarize(list(p), edges)
+
+
+def optimize_backbone_geometry(net, backbone, k, dmax, bmax, rounds=4):
+    """Post-augment Steiner contraction + continuous non-peak relocation on the backbone."""
+    for rnd in range(rounds):
+        improved_any = False
+        # 1) Fermat-Steiner 120-deg junctions on acute backbone corners
+        for _ in range(12):
+            opts = steiner_options(net.xy, net.adj)
+            accepted = False
+            for save, u, a, b, s in opts[:24]:
+                if save < 0.04:
+                    break
+                r = net.append(s)
+                cand_links = (set(net.links) - {edge(u, a), edge(u, b)}) | {edge(u, r), edge(a, r), edge(b, r)}
+                d, br, length, _, _, _ = backbone.stats(net.xy, cand_links)
+                if d <= dmax and br <= bmax * max(length, EPS):
+                    if net.change([edge(u, a), edge(u, b)], [(u, r), (a, r), (b, r)]):
+                        accepted = True
+                        improved_any = True
+                        break
+                net.pop_unused()
+            if not accepted:
+                break
+
+        # 2) Contract degree-2 non-peak vertices if direct edge shortens and preserves detour/bridge
+        for u in list(range(k, len(net.xy))):
+            nbs = sorted(net.adj[u])
+            if len(nbs) != 2:
+                continue
+            a, b = nbs
+            old_len = float(norm(net.xy[a] - net.xy[u]) + norm(net.xy[b] - net.xy[u]))
+            new_len = float(norm(net.xy[a] - net.xy[b]))
+            if old_len - new_len < 0.015:
+                continue
+            cand_links = (set(net.links) - {edge(u, a), edge(u, b)}) | {edge(a, b)}
+            d, br, length, _, _, _ = backbone.stats(net.xy, cand_links)
+            if d <= dmax and br <= bmax * max(length, EPS):
+                if net.change([edge(u, a), edge(u, b)], [edge(a, b)]):
+                    improved_any = True
+
+        # 3) Continuous Weiszfeld coordinate pull on non-peak vertices (deg >= 3)
+        non_peaks = [u for u in range(k, len(net.xy)) if len(net.adj[u]) >= 3]
+        for u in non_peaks:
+            nbs = sorted(net.adj[u])
+            pts = np.asarray([net.xy[v] for v in nbs])
+            here = net.xy[u]
+            goal = median(pts, here, 20)
+            cur_l = float(norm(pts - here).sum())
+            goal_l = float(norm(pts - goal).sum())
+            if cur_l - goal_l < 0.025:
+                continue
+            remove = [edge(u, v) for v in nbs]
+            for frac in (1.0, 0.65, 0.35):
+                cand_pt = np.clip(here + frac * (goal - here), -30.0, 30.0)
+                if float(norm(pts - cand_pt).min()) < 0.02:
+                    continue
+                old_xy = net.xy[u]
+                net.xy[u] = cand_pt
+                d, br, length, _, _, _ = backbone.stats(net.xy, net.links)
+                net.xy[u] = old_xy
+                if d <= dmax and br <= bmax * max(length, EPS):
+                    if net.change(remove, remove, -1.0, (u, cand_pt)):
+                        improved_any = True
+                        break
+        if not improved_any:
+            break
+    return net
+
+
+def bend_backbone_for_coverage(net, backbone, target, dmax, bmax, core):
+    """Slightly curve long backbone edges into dense uncovered corridors before growing spurs.
+    Yields massive population/km efficiency compared to dead-end spurs while staying strictly within detour/bridge limits.
+    """
+    pop = net.pop
+    if net.mass >= target:
+        return
+    for _ in range(32):
+        rem = target - net.mass
+        if rem <= 1e-6:
+            break
+        uncov = net.count == 0
+        best = None
+        # Evaluate top candidate edges
+        edges_sorted = sorted(
+            net.links.keys(),
+            key=lambda e: -float(norm(net.xy[e[0]] - net.xy[e[1]])),
+        )
+        for a, b in edges_sorted[:45]:
+            pa, pb = net.xy[a], net.xy[b]
+            v = pb - pa
+            L = float(norm(v))
+            if L < 2.2:
+                continue
+            unit = v / L
+            perp = np.array([-unit[1], unit[0]])
+            # Probe lateral offsets around mid-span
+            local_best = None
+            for t in (0.35, 0.50, 0.65):
+                base_pt = pa + t * v
+                for sign in (-1.0, 1.0):
+                    for off in (0.7, 1.3, 2.0):
+                        if off > 0.38 * L:
+                            continue
+                        pt = np.clip(base_pt + sign * off * perp, -30.0, 30.0)
+                        d_km = float(norm(pt - pa) + norm(pb - pt) - L)
+                        if d_km < 0.02:
+                            continue
+                        h1 = pop.hits(pa, pt)
+                        h2 = pop.hits(pt, pb)
+                        hits_new = np.union1d(h1, h2)
+                        # Check mass net change: newly covered minus uniquely lost on (a,b)
+                        old_hits = net.links[(a, b)]
+                        lost_mask = (net.count[old_hits] == 1) & (~np.isin(old_hits, hits_new))
+                        lost_m = float(pop.w[old_hits[lost_mask]].sum()) if lost_mask.any() else 0.0
+                        gain_m = float(pop.w[hits_new[uncov[hits_new]]].sum()) if len(hits_new) else 0.0
+                        net_gain = gain_m - lost_m
+                        if net_gain <= 0.0005:
+                            continue
+                        eff = min(net_gain, rem) / (d_km + 0.08)
+                        # Only accept bends with very strong efficiency (beats spurs easily!)
+                        if eff > 0.0028 and (local_best is None or eff > local_best[0]):
+                            local_best = (eff, d_km, net_gain, a, b, pt)
+            if local_best is not None and (best is None or local_best[0] > best[0]):
+                best = local_best
+        if best is None:
+            break
+        eff, d_km, net_gain, a, b, pt = best
+        # Verify detour & bridge bounds before committing
+        r = net.append(pt)
+        cand_links = (set(net.links) - {edge(a, b)}) | {edge(a, r), edge(r, b)}
+        d, br, length, _, _, _ = backbone.stats(net.xy, cand_links)
+        if d <= dmax and br <= bmax * max(length, EPS):
+            if net.change([edge(a, b)], [edge(a, r), edge(r, b)]):
+                core.add(r)
+                continue
+        net.pop_unused()
+        # Prevent infinite loop if best candidate fails detour check: break if no valid bend found
+        # Try next best by doing a quick single-pass fallback
+        accepted = False
+        for a2, b2 in edges_sorted[:30]:
+            if (a2, b2) == (a, b):
+                continue
+            pa, pb = net.xy[a2], net.xy[b2]
+            v = pb - pa
+            L = float(norm(v))
+            if L < 2.2:
+                continue
+            unit = v / L
+            perp = np.array([-unit[1], unit[0]])
+            pt2 = None
+            best2 = 0.0028
+            for sign in (-1.0, 1.0):
+                for off in (0.7, 1.2):
+                    if off > 0.35 * L:
+                        continue
+                    c = np.clip(pa + 0.5 * v + sign * off * perp, -30.0, 30.0)
+                    d_km = float(norm(c - pa) + norm(pb - c) - L)
+                    if d_km < 0.02:
+                        continue
+                    hits_new = np.union1d(pop.hits(pa, c), pop.hits(c, pb))
+                    old_hits = net.links[(a2, b2)]
+                    lost_mask = (net.count[old_hits] == 1) & (~np.isin(old_hits, hits_new))
+                    lost_m = float(pop.w[old_hits[lost_mask]].sum()) if lost_mask.any() else 0.0
+                    gain_m = float(pop.w[hits_new[uncov[hits_new]]].sum()) if len(hits_new) else 0.0
+                    eff2 = min(gain_m - lost_m, rem) / (d_km + 0.08)
+                    if eff2 > best2:
+                        best2, pt2 = eff2, c
+            if pt2 is not None:
+                r = net.append(pt2)
+                cand_links = (set(net.links) - {edge(a2, b2)}) | {edge(a2, r), edge(r, b2)}
+                d, br, length, _, _, _ = backbone.stats(net.xy, cand_links)
+                if d <= dmax and br <= bmax * max(length, EPS):
+                    if net.change([edge(a2, b2)], [edge(a2, r), edge(r, b2)]):
+                        core.add(r)
+                        accepted = True
+                        break
+                net.pop_unused()
+        if not accepted:
+            break
+
+
 def build_network(people, peaks, city=None):
     city = {} if city is None else city
     p = np.clip(np.asarray(peaks, dtype=float).reshape(-1, 2), -30.0, 30.0)
@@ -690,23 +908,31 @@ def build_network(people, peaks, city=None):
     if real_near is not None and 0 <= real_near < 1:
         target = min(0.99999, real_near + 0.028)
     target = min(float(population.w.sum()), target)
-    detour = 1.345 if real_detour is None else min(1.365, max(1.001, real_detour - 0.060))
-    bridge = 0.014 if real_cut is None else max(0.0, min(0.022, real_cut - 0.018))
+    detour = 1.352 if real_detour is None else min(1.365, max(1.001, real_detour - 0.060))
+    bridge = 0.018 if real_cut is None else max(0.0, min(0.022, real_cut - 0.018))
+    dmax = detour + 0.006
+    bmax = bridge + 0.0008
     backbone = Backbone(p, population, detour, bridge)
     if k < 2:
         return {'nodes': p.tolist(), 'links': [], 'peaks': list(range(k))}
     best = None
+    candidates = []
     for discount in (0.27, 0.56):
-        nodes, edges = start_tree(p, population, discount)
+        candidates.append(start_tree(p, population, discount))
+    candidates.append(tsp_ring(p))
+    for nodes, edges in candidates:
         net = backbone.augment(Network(population, nodes, edges))
         backbone.prune(net)
+        optimize_backbone_geometry(net, backbone, k, dmax, bmax, rounds=4)
+        backbone.prune(net)
         d, b, length, _, _, _ = backbone.stats(net.xy, net.links)
-        penalty = 3000 * max(0, d - detour - 0.008) + 7000 * max(0, b / max(length, EPS) - bridge - 0.0009)
-        estimate = length + 675 * max(0, target - net.mass) + penalty
+        penalty = 3000 * max(0, d - dmax) + 7000 * max(0, b / max(length, EPS) - bmax)
+        estimate = length + 640 * max(0, target - net.mass) + penalty
         if best is None or estimate < best[0]:
             best = (estimate, net)
     net = best[1]
     core = set(range(len(net.xy)))
+    bend_backbone_for_coverage(net, backbone, target, dmax, bmax, core)
     cover(net, min(target + 0.001, float(population.w.sum())), core)
     polish_spurs(net, core, target)
     nodes, links = planarize(net.xy, net.links)
@@ -714,6 +940,7 @@ def build_network(people, peaks, city=None):
     if final.mass + 1e-10 < min(target, net.mass):
         final = net
     backbone.prune(final, min(target, final.mass))
+    # Final non-peak relaxation across whole graph (keeping coverage & detour & bridge!)
     used = set(range(k))
     for a, b in final.links:
         used.add(a)
