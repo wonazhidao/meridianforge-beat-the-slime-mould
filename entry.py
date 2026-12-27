@@ -112,12 +112,18 @@ class Network:
 
     def edit(self, remove, add, floor=-1, move=None):
         gone = sorted(set(remove))
-        added = sorted({edge(a, b) for a, b in add if a != b} - (self.links.keys() - set(gone)))
-        previous = None
-        if move is not None:
+        removed = set(gone)
+        added = sorted(e for e in {edge(a, b) for a, b in add if a != b}
+                       if e in removed or e not in self.links)
+        if move is None:
+            hits_new = [(e, self.pop.hits(self.xy[e[0]], self.xy[e[1]])) for e in added]
+        else:
             u, point = move
-            previous, self.xy[u] = self.xy[u], point
-        hits_new = [(e, self.pop.hits(self.xy[e[0]], self.xy[e[1]])) for e in added]
+            if any(edge(u, v) not in removed for v in self.adj[u]):
+                raise ValueError('Moving a vertex requires refreshing every incident edge')
+            hits_new = [((a, b), self.pop.hits(point if a == u else self.xy[a],
+                                               point if b == u else self.xy[b]))
+                        for a, b in added]
         counts, weights = self.count, self.pop.w
         mass = self.mass
         for e in gone:
@@ -132,9 +138,9 @@ class Network:
                 counts[ids] -= 1
             for e in gone:
                 counts[self.links[e]] += 1
-            if move is not None:
-                self.xy[u] = previous
             return False
+        if move is not None:
+            self.xy[u] = point
         self.mass = mass
         for a, b in gone:
             del self.links[a, b]
@@ -242,6 +248,46 @@ def median(points, start=None, steps=24):
     for _ in range(steps):
         w = 1 / np.maximum(norm(points - q), 1e-7)
         q = (w @ points) / w.sum()
+    return np.clip(q, -30, 30)
+
+
+def fermat_point(points):
+    a, b, c = points
+    ab, ac, bc = b - a, c - a, c - b
+    area = abs(float(cross(ab, ac)))
+    dots = np.array([ab @ ac, -ab @ bc, ac @ bc], dtype=float)
+    den = area + math.sqrt(3.0) * dots
+    i = int(np.argmin(den))
+    if den[i] <= 1e-13 or area <= 1e-14:
+        return points[i].copy()
+    weights = den.min() / den
+    return np.clip((weights @ points) / weights.sum(), -30, 30)
+
+
+def geometric_goal(points, here):
+    if len(points) == 1:
+        return points[0]
+    if len(points) == 2:
+        return project(here, points[0], points[1])[1]
+    if len(points) == 3:
+        return fermat_point(points)
+    q = here.copy()
+    for _ in range(36):
+        delta = points - q
+        distances = norm(delta)
+        free = distances > 1e-10
+        if not free.any():
+            break
+        weights = 1.0 / distances[free]
+        direction = weights @ delta[free]
+        size = math.hypot(float(direction[0]), float(direction[1]))
+        fixed = len(points) - int(free.sum())
+        if size <= fixed + 1e-10:
+            break
+        step = direction * ((1.0 - fixed / size) / weights.sum())
+        q = q + step
+        if float(step @ step) < 1e-14:
+            break
     return np.clip(q, -30, 30)
 
 
@@ -517,21 +563,30 @@ class Backbone:
             net = Network(self.pop, xy, links)
         return net
 
-    def prune(self, net, floor=None):
-        _, _, _, _, _, bridges = self.stats(net.xy, net.links)
+    def prune(self, net, floor=None, passes=1):
         p = net.xy
-        order = sorted(net.links, key=lambda e: (-float(norm(p[e[0]] - p[e[1]])), e))
-        for e in order:
-            ids = net.links[e]
-            loss = float(self.pop.w[ids[net.count[ids] == 1]].sum())
-            if floor is None and 480 * loss > float(norm(p[e[0]] - p[e[1]])) + 0.10:
-                continue
-            if floor is not None and net.mass - loss < floor - 1e-11:
-                continue
-            if e in bridges and min(e) < self.k:
-                continue
-            if self.feasible(p, net.links.keys() - {e}):
-                net.edit([e], [])
+        for _ in range(passes):
+            _, _, _, _, _, bridges = self.stats(p, net.links)
+            order = sorted(net.links, key=lambda e: (-float(norm(p[e[0]] - p[e[1]])), e))
+            changed = False
+            for e in order:
+                a, b = e
+                if (a < self.k and len(net.adj[a]) == 1) or (b < self.k and len(net.adj[b]) == 1):
+                    continue
+                if e in bridges:
+                    leaf = (a >= self.k and len(net.adj[a]) == 1) or (b >= self.k and len(net.adj[b]) == 1)
+                    if not leaf or (passes == 1 and min(e) < self.k):
+                        continue
+                ids = net.links[e]
+                loss = float(self.pop.w[ids[net.count[ids] == 1]].sum())
+                if floor is None and 480 * loss > float(norm(p[a] - p[b])) + 0.10:
+                    continue
+                if floor is not None and net.mass - loss < floor - 1e-11:
+                    continue
+                if self.feasible(p, net.links.keys() - {e}):
+                    changed |= net.edit([e], [], -1 if floor is None else floor)
+            if not changed:
+                break
 
     def bend_existing(self, net):
         cache = {}
@@ -589,7 +644,10 @@ class Backbone:
             if not accepted:
                 break
 
-    def relax(self, net, floor, sweeps):
+    def relax(self, net, floor, sweeps, polish=False):
+        if polish:
+            self.polish_geometry(net, floor, sweeps)
+            return
         for _ in range(sweeps):
             saving = 0.0
             for u in range(self.k, len(net.xy)):
@@ -640,6 +698,123 @@ class Backbone:
                         high = fraction
                 saving += before - float(norm(points - net.xy[u]).sum())
             if saving < 0.035:
+                break
+
+    def polish_geometry(self, net, floor, sweeps):
+        def attempt(old, add, move=None):
+            removed = set(old)
+            fresh = sorted({edge(a, b) for a, b in add if a != b}
+                           - (net.links.keys() - removed))
+            rest = net.links.keys() - removed
+            trial = list(net.xy)
+            if move is not None:
+                trial[move[0]] = move[1]
+            old_km = sum(math.dist(net.xy[a], net.xy[b]) for a, b in sorted(removed))
+            new_km = sum(math.dist(trial[a], trial[b]) for a, b in fresh)
+            saving = old_km - new_km
+            if saving <= 0.00015:
+                return 0.0
+            if fresh:
+                es = np.asarray(sorted(rest), dtype=np.intp).reshape(-1, 2)
+                coords = np.asarray(trial)
+                starts, ends = coords[es[:, 0]], coords[es[:, 1]]
+                for a, b in fresh:
+                    if not clearance(trial[a], trial[b], starts, ends):
+                        return 0.0
+                for i, (a, b) in enumerate(fresh):
+                    for c, d in fresh[:i]:
+                        if not clearance(trial[a], trial[b], coords[[c]], coords[[d]]):
+                            return 0.0
+            if not self.feasible(trial, rest | set(fresh)):
+                return 0.0
+            return saving if net.edit(removed, fresh, floor, move) else 0.0
+
+        for sweep in range(sweeps):
+            saved = 0.0
+            vertices = list(range(self.k, len(net.xy)))
+            if sweep % 2:
+                vertices.reverse()
+            for u in vertices:
+                ns = sorted(net.adj[u])
+                if not ns:
+                    continue
+                old = [edge(u, v) for v in ns]
+                cur_pt = net.xy[u]
+                points = np.asarray([net.xy[v] for v in ns])
+                before = float(norm(points - cur_pt).sum())
+                if len(ns) <= 2:
+                    add = [edge(*ns)] if len(ns) == 2 else []
+                    gain = attempt(old, add)
+                    if gain:
+                        saved += gain
+                        continue
+                elif sweep % 2 == 0:
+                    contractions = []
+                    for v in ns:
+                        add = [edge(v, w) for w in ns if w != v and edge(v, w) not in net.links]
+                        cost = sum(math.dist(net.xy[a], net.xy[b]) for a, b in add)
+                        if cost < before - 0.00015:
+                            contractions.append((cost, v, add))
+                    contracted = False
+                    for _, _, add in sorted(contractions):
+                        gain = attempt(old, add)
+                        if gain:
+                            saved += gain
+                            contracted = True
+                            break
+                    if contracted:
+                        continue
+                goal = geometric_goal(points, cur_pt)
+                if before - float(norm(points - goal).sum()) <= 0.00015:
+                    continue
+                origin = cur_pt.copy()
+                direction = goal - origin
+                low, high = 0.0, 1.0
+                for step in range(9 if len(ns) == 1 else 7):
+                    fraction = 1.0 if step == 0 and len(ns) > 1 else 0.5 * (low + high)
+                    point = np.clip(origin + fraction * direction, -30, 30)
+                    lengths = norm(points - point)
+                    if lengths.min() < 0.015:
+                        high = fraction
+                        continue
+                    if float(norm(points - cur_pt).sum() - lengths.sum()) <= 0.00015:
+                        break
+                    gain = attempt(old, old, (u, point))
+                    if gain:
+                        saved += gain
+                        cur_pt = net.xy[u]
+                        low = fraction
+                        if fraction == 1.0:
+                            break
+                    else:
+                        high = fraction
+            if sweep in (0, 2, 4):
+                options = []
+                for u, neighbors in enumerate(net.adj):
+                    for a, b in combinations(sorted(neighbors), 2):
+                        if edge(a, b) in net.links:
+                            continue
+                        points = np.asarray([net.xy[u], net.xy[a], net.xy[b]])
+                        x, y = points[1] - points[0], points[2] - points[0]
+                        dx, dy = math.hypot(*x), math.hypot(*y)
+                        if min(dx, dy) < 0.045 or float(x @ y) <= -0.5 * dx * dy:
+                            continue
+                        point = fermat_point(points)
+                        lengths = norm(points - point)
+                        gain = dx + dy - float(lengths.sum())
+                        if gain > 0.002 and lengths.min() >= 0.015:
+                            options.append((-gain, u, a, b, point))
+                for _, u, a, b, point in sorted(options, key=lambda item: item[:4])[:40]:
+                    old = [edge(u, a), edge(u, b)]
+                    if any(e not in net.links for e in old):
+                        continue
+                    r = net.append(point)
+                    gain = attempt(old, [(u, r), (a, r), (b, r)])
+                    if gain:
+                        saved += gain
+                    else:
+                        net.undo_append()
+            if saved < 0.001 and sweep >= 1:
                 break
 
     def compress_pairs(self, net, floor, rounds):
@@ -938,6 +1113,28 @@ def build_network(people, peaks, city=None):
             if best is None or score < best[0]:
                 best = score, candidate
     net = best[1]
+    if best[0][0] <= EPS and solver.feasible(net.xy, net.links):
+        polished = Network(pop, list(net.xy), sorted(net.links))
+        floor = min(polished.mass, target)
+        solver.prune(polished, floor, passes=2)
+        solver.relax(polished, floor, 6, polish=True)
+        solver.prune(polished, floor, passes=3)
+        solver.relax(polished, floor, 2, polish=True)
+        rebuilt = Network(pop, list(polished.xy), sorted(polished.links))
+        if (np.array_equal(rebuilt.count, polished.count)
+                and abs(rebuilt.mass - polished.mass) <= 1e-9):
+            xy, links = planarize(rebuilt.xy, rebuilt.links, k)
+            for candidate in (Network(pop, xy, links), rebuilt):
+                rounded = [np.array([round(float(x), 9) for x in point]) for point in candidate.xy]
+                checked = Network(pop, rounded, sorted(candidate.links))
+                d, b, length, *_ = solver.stats(checked.xy, checked.links)
+                violation = (max(0, target - checked.mass - 1e-10)
+                             + max(0, d - detour - 1e-10)
+                             + max(0, b / max(length, EPS) - bridge - 1e-10))
+                if (checked.mass >= floor - 1e-11 and d <= detour + EPS
+                        and b <= bridge * length + EPS and (violation, length) < best[0]):
+                    best = (violation, length), checked
+                    net = checked
     used = sorted(set(range(k)) | {u for e in net.links for u in e})
     indices = {u: i for i, u in enumerate(used)}
     return {
