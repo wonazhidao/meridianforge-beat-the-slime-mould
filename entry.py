@@ -52,10 +52,16 @@ class Population:
 
     def hits(self, a, b):
         length = float(norm(b - a))
-        count = max(1, math.ceil(length / 1.4))
-        samples = a + np.linspace(0, 1, count + 1)[:, None] * (b - a)
-        nearby = self.tree.query_ball_point(samples, math.hypot(R, length / (2 * count)) + EPS)
-        ids = np.asarray(sorted(set().union(*nearby)), dtype=np.intp)
+        if length <= 0.7:
+            nearby = self.tree.query_ball_point(0.5 * (a + b), R + 0.5 * length + EPS,
+                                                return_sorted=True)
+            ids = np.asarray(nearby, dtype=np.intp)
+        else:
+            count = math.ceil(length / 1.4)
+            samples = a + np.linspace(0, 1, count + 1)[:, None] * (b - a)
+            nearby = self.tree.query_ball_point(samples, math.hypot(R, length / (2 * count)) + EPS,
+                                                return_sorted=False)
+            ids = np.asarray(sorted(set().union(*nearby)), dtype=np.intp)
         if not len(ids):
             return ids
         points = self.xy[ids]
@@ -133,11 +139,16 @@ class Network:
         for e, ids in hits_new:
             mass += float(weights[ids[counts[ids] == 0]].sum())
             counts[ids] += 1
-        if mass + 1e-11 < floor or (validate is not None and not validate()):
-            for _, ids in hits_new:
-                counts[ids] -= 1
-            for e in gone:
-                counts[self.links[e]] += 1
+        accepted = False
+        try:
+            accepted = mass + 1e-11 >= floor and (validate is None or validate())
+        finally:
+            if not accepted:
+                for _, ids in hits_new:
+                    counts[ids] -= 1
+                for e in gone:
+                    counts[self.links[e]] += 1
+        if not accepted:
             return False
         if move is not None:
             self.xy[u] = point
@@ -584,11 +595,12 @@ class Backbone:
                 if floor is not None and net.mass - loss < floor - 1e-11:
                     continue
                 trial_links = net.links.keys() - {e}
-                if self.feasible(p, trial_links):
+                mean, critical, length, _, _, trial_bridges = self.stats(
+                    p, trial_links, cap=self.detour + EPS)
+                if mean <= self.detour + EPS and critical <= self.bridge * length + EPS:
                     if net.edit([e], [], -1 if floor is None else floor):
                         changed = True
-                        if e not in bridges:
-                            _, _, _, _, _, bridges = self.stats(p, net.links)
+                        bridges = trial_bridges
             if not changed:
                 break
 
@@ -753,32 +765,64 @@ class Backbone:
                     lo = left
             return np.clip(origin + best_length * best_ray, -30, 30)
 
+        current_mean, current_bridge, current_length, *_ = self.stats(net.xy, net.links)
+        cached_old = None
+        rest = starts = ends = None
+
         def attempt(old, add, move=None):
-            removed = set(old)
-            rest = net.links.keys() - removed
+            nonlocal cached_old, rest, starts, ends
+            nonlocal current_mean, current_bridge, current_length
+            removed = tuple(sorted(old))
+            if removed != cached_old:
+                cached_old = removed
+                rest = net.links.keys() - set(removed)
+                starts = ends = None
             fresh = sorted({edge(a, b) for a, b in add if a != b} - rest)
-            trial = list(net.xy)
+            trial = net.xy
             if move is not None:
+                trial = list(trial)
                 trial[move[0]] = move[1]
-            old_km = sum(math.dist(net.xy[a], net.xy[b]) for a, b in sorted(removed))
+            old_km = sum(math.dist(net.xy[a], net.xy[b]) for a, b in removed)
             new_km = sum(math.dist(trial[a], trial[b]) for a, b in fresh)
             saving = old_km - new_km
             if saving <= 0.00005:
                 return 0.0
             if fresh:
-                es = np.asarray(sorted(rest), dtype=np.intp).reshape(-1, 2)
-                coords = np.asarray(trial)
-                starts, ends = coords[es[:, 0]], coords[es[:, 1]]
+                if starts is None:
+                    es = np.asarray(sorted(rest), dtype=np.intp).reshape(-1, 2)
+                    coords = np.asarray(net.xy)
+                    starts, ends = coords[es[:, 0]], coords[es[:, 1]]
                 for a, b in fresh:
                     if not clearance(trial[a], trial[b], starts, ends):
                         return 0.0
                 for i, (a, b) in enumerate(fresh):
                     for c, d in fresh[:i]:
-                        if not clearance(trial[a], trial[b], coords[[c]], coords[[d]]):
+                        if not clearance(trial[a], trial[b], np.asarray([trial[c]]),
+                                         np.asarray([trial[d]])):
                             return 0.0
-            trial_links = net.links if move is not None and removed == set(fresh) else rest | set(fresh)
-            valid = lambda: self.feasible(trial, trial_links)
-            return saving if net.edit(removed, fresh, floor, move, validate=valid) else 0.0
+            same_topology = tuple(fresh) == removed
+            leaf_only = len(removed) == 1 and (
+                (move is not None and same_topology and move[0] >= self.k and len(net.adj[move[0]]) == 1)
+                or (not fresh and any(v >= self.k and len(net.adj[v]) == 1 for v in removed[0]))
+            )
+            trial_metrics = None
+
+            def valid():
+                nonlocal trial_metrics
+                if leaf_only:
+                    trial_metrics = current_mean, current_bridge, current_length - saving
+                else:
+                    trial_links = net.links if same_topology else rest | set(fresh)
+                    trial_metrics = self.stats(trial, trial_links, cap=self.detour + EPS)[:3]
+                mean, critical, length = trial_metrics
+                return mean <= self.detour + EPS and critical <= self.bridge * length + EPS
+
+            if not net.edit(removed, fresh, floor, move, validate=valid):
+                return 0.0
+            current_mean, current_bridge, current_length = trial_metrics
+            if not same_topology:
+                cached_old = None
+            return saving
 
         for sweep in range(sweeps):
             saved = 0.0
@@ -849,17 +893,49 @@ class Backbone:
                     if lengths.min() < 0.015:
                         high = fraction
                         continue
-                    if float(norm(points - cur_pt).sum() - lengths.sum()) <= 0.00005:
+                    trial_length = float(lengths.sum())
+                    if before - trial_length <= 0.00005:
                         break
                     gain = attempt(old, old, (u, point))
                     if gain:
                         saved += gain
                         cur_pt = net.xy[u]
+                        before = trial_length
                         low = fraction
                         if fraction == 1.0:
                             break
                     else:
                         high = fraction
+                if len(ns) == 1 or low == 1.0:
+                    continue
+                span = min(0.55, 0.7 * math.dist(goal, cur_pt))
+                if span < 0.0005:
+                    continue
+                delta = points - cur_pt
+                descent = (delta / norm(delta)[:, None]).sum(axis=0)
+                size = math.hypot(*descent)
+                if size < 1e-7:
+                    continue
+                unit = descent / size
+                normal = np.array([-unit[1], unit[0]])
+                cosine = 0.55 if sweep % 2 == 0 else 0.25
+                lateral = math.sqrt(1.0 - cosine * cosine) * normal
+                improved = False
+                for sign in (1.0, -1.0) if sweep % 2 == 0 else (-1.0, 1.0):
+                    ray = cosine * unit + sign * lateral
+                    for fraction in (1.0, 0.4, 0.16):
+                        point = np.clip(cur_pt + fraction * span * ray, -30, 30)
+                        lengths = norm(points - point)
+                        if lengths.min() < 0.015 or before - float(lengths.sum()) <= 0.00005:
+                            continue
+                        gain = attempt(old, old, (u, point))
+                        if gain:
+                            saved += gain
+                            cur_pt = net.xy[u]
+                            improved = True
+                            break
+                    if improved:
+                        break
             if sweep % 2 == 0 and sweep + 1 < sweeps:
                 options = []
                 for u, neighbors in enumerate(net.adj):
@@ -876,7 +952,7 @@ class Backbone:
                         gain = dx + dy - float(lengths.sum())
                         if gain > 0.0005 and lengths.min() >= 0.015:
                             options.append((-gain, u, a, b, point))
-                for _, u, a, b, point in sorted(options, key=lambda item: item[:4])[:48]:
+                for _, u, a, b, point in sorted(options, key=lambda item: item[:4]):
                     old = [edge(u, a), edge(u, b)]
                     if any(e not in net.links for e in old):
                         continue
