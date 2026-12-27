@@ -352,7 +352,7 @@ def start_tree(p, pop, discount):
     return planarize(net.xy, net.links, len(p))
 
 
-def start_ring(p, pop=None):
+def start_ring(p, pop=None, reward_scale=0.36, starts=10):
     n = len(p)
     d = cdist(p, p)
     if pop is not None:
@@ -365,9 +365,9 @@ def start_ring(p, pop=None):
             interior = np.setdiff1d(hits, np.union1d(disks[a], disks[b]), assume_unique=True)
             mass = float(pop.w[interior].sum())
             reward = min(1.0, 390 * mass / (km + 0.7))
-            d[a, b] = d[b, a] = km * (1 - 0.36 * reward)
+            d[a, b] = d[b, a] = km * (1 - reward_scale * reward)
     best = math.inf, []
-    for start in range(min(10, n)):
+    for start in range(min(starts, n)):
         tour, left = [start], set(range(n)) - {start}
         while left:
             v = min(left, key=lambda u: (d[tour[-1], u], u))
@@ -1035,8 +1035,89 @@ class Backbone:
             if not accepted:
                 break
 
+    def compress_shared_trunks(self, net, floor, rounds):
+        for _ in range(rounds):
+            p = np.asarray(net.xy)
+            es = np.asarray(sorted(net.links), dtype=np.intp).reshape(-1, 2)
+            a, b = es.T
+            vectors = p[b] - p[a]
+            lengths = norm(vectors)
+            _, _, _, _, _, bridges = self.stats(p, net.links)
+            pool = [i for i in top(lengths, len(es))
+                    if lengths[i] > 5.0 and tuple(es[i]) not in bridges][:32]
+            pairs = []
+            for i, j in combinations(pool, 2):
+                u, v = map(int, es[i])
+                w, z = map(int, es[j])
+                if len({u, v, w, z}) != 4:
+                    continue
+                dot = float(vectors[i] @ vectors[j])
+                if abs(dot) < 0.75 * lengths[i] * lengths[j]:
+                    continue
+                if dot < 0:
+                    w, z = z, w
+                left, right = p[[u, w]], p[[v, z]]
+                gaps = norm(left - right[::-1])
+                max_gap = max(math.dist(*left), math.dist(*right))
+                if max_gap > 0.85 * min(lengths[i], lengths[j]):
+                    continue
+                x, y = left.mean(axis=0), right.mean(axis=0)
+                before = float(lengths[i] + lengths[j])
+                midpoint_saving = before - 2 * max_gap + abs(math.dist(*left) - math.dist(*right)) - math.dist(x, y)
+                if midpoint_saving > -1.0:
+                    pairs.append((midpoint_saving, int(i), int(j), u, v, w, z, x, y, before))
+
+            proposals = []
+            for _, i, j, u, v, w, z, x, y, before in sorted(pairs, key=lambda item: (-item[0], item[1], item[2]))[:16]:
+                for _ in range(7):
+                    x = fermat_point(np.array([p[u], p[w], y]))
+                    y = fermat_point(np.array([p[v], p[z], x]))
+                junctions = np.array([x, y])
+                variants = [junctions]
+                for s, t in ((u, v), (w, z)):
+                    _, feet = project(junctions, p[s], p[t])
+                    variants.append(junctions + 0.55 * (feet - junctions))
+                for points in variants:
+                    x, y = points
+                    km = norm(np.array([p[u] - x, p[w] - x, p[v] - y, p[z] - y, x - y]))
+                    saving = before - float(km.sum())
+                    if km.min() >= 0.12 and saving >= 0.30:
+                        proposals.append((saving, i, j, u, v, w, z, points))
+
+            accepted = False
+            for _, i, j, u, v, w, z, points in sorted(proposals, key=lambda item: (-item[0], item[1], item[2])):
+                x, y = points
+                mask = (np.arange(len(es)) != i) & (np.arange(len(es)) != j)
+                starts, ends = p[a[mask]], p[b[mask]]
+                for start, end in ((p[u], x), (p[w], x), (p[v], y), (p[z], y), (x, y)):
+                    if not clearance(start, end, starts, ends):
+                        break
+                    starts = np.vstack((starts, start))
+                    ends = np.vstack((ends, end))
+                else:
+                    r, s = net.append(x), net.append(y)
+                    remove = (tuple(es[i]), tuple(es[j]))
+                    trunk = edge(r, s)
+                    add = {edge(u, r), edge(w, r), edge(v, s), edge(z, s), trunk}
+                    trial = (net.links.keys() - set(remove)) | add
+
+                    def valid():
+                        mean, critical, length, _, _, trial_bridges = self.stats(
+                            net.xy, trial, cap=self.detour + EPS)
+                        return (mean <= self.detour + EPS and critical <= self.bridge * length + EPS
+                                and trunk not in trial_bridges)
+
+                    if net.edit(remove, add, floor, validate=valid):
+                        accepted = True
+                        break
+                    net.undo_append()
+                    net.undo_append()
+            if not accepted:
+                break
+
     def exchange(self, net, floor, attempts):
         self.compress_pairs(net, floor, 2 if attempts <= 3 else 3)
+        self.compress_shared_trunks(net, floor, 1 if attempts <= 3 else 2)
         for _ in range(attempts):
             p = np.asarray(net.xy)
             es = np.asarray(sorted(net.links), dtype=np.intp)
@@ -1216,9 +1297,19 @@ def build_network(people, peaks, city=None):
     bridge = 0.020 if real_b is None else max(0, min(0.020, real_b - 0.0152))
     solver = Backbone(p, pop, detour, bridge, target)
     seeds = [start_tree(p, pop, 0.43), start_tree(p, pop, 0.92), start_ring(p)]
-    weighted = start_ring(p, pop)
-    if weighted[1] != seeds[-1][1]:
-        seeds.append(weighted)
+    weighted = []
+    for strength, starts in ((0.36, 10), (0.60, 6)):
+        xy, links = start_ring(p, pop, reward_scale=strength, starts=starts)
+        if links == seeds[-1][1] or any(links == item[2] for item in weighted):
+            continue
+        ring = Network(pop, xy, links)
+        d, b, length, *_ = solver.stats(xy, links)
+        estimate = (length + 690 * max(0, target - ring.mass) + 95 * max(0, d - detour)
+                    + 250 * max(0, b / max(length, EPS) - bridge))
+        weighted.append((estimate, xy, links))
+    if weighted:
+        _, xy, links = min(weighted, key=lambda item: item[0])
+        seeds.append((xy, links))
     alternatives = []
     for xy, links in seeds:
         net = solver.augment(Network(pop, xy, links))
