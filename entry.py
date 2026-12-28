@@ -1665,6 +1665,25 @@ def cover(net, target, max_steps=680, budget=math.inf):
                                valid[top(capped / (approach + 0.16), 160)],
                                valid[top(gain[valid], 80)]])
         centers, disks = centers[pool], disks[pool]
+        # Include isolated uncovered points whose coverage disks nearly touch track.
+        missing = np.flatnonzero(net.count == 0)
+        if len(missing):
+            points = np.clip(net.pop.xy[missing], -30, 30)
+            gap = tree.query(points, k=1)[0]
+            eligible = np.flatnonzero(gap <= math.hypot(budget + R, 0.325) + EPS)
+            if len(eligible):
+                cost = np.maximum(0.0151, gap[eligible] - R)
+                weight = np.minimum(net.pop.w[missing[eligible]], target - net.mass)
+                chosen = eligible[top(weight / (cost + 0.035), 120)]
+                extra = points[chosen]
+                rows = net.pop.tree.query_ball_point(extra, R - 0.0001, return_sorted=True)
+                ptr = np.r_[0, np.cumsum([len(row) for row in rows])]
+                cols = np.fromiter((j for row in rows for j in row), dtype=np.intp, count=int(ptr[-1]))
+                extra_disks = csr_matrix((np.ones(len(cols)), cols, ptr),
+                                         shape=(len(extra), len(net.pop.w)))
+                from scipy.sparse import vstack
+                centers = np.vstack((centers, extra))
+                disks = vstack((disks, extra_disks), format='csr')
     best_distance = np.full(len(centers), np.inf)
     nearest = np.zeros(len(centers), dtype=np.intp)
     parameter = np.zeros(len(centers))
@@ -1680,7 +1699,7 @@ def cover(net, target, max_steps=680, budget=math.inf):
 
     for a, b in sorted(net.links):
         register(a, b)
-    for _ in range(max_steps):
+    for recovery_step in range(max_steps):
         remaining = target - net.mass
         if remaining <= (1e-11 if recovering else 1e-10) or budget < 0.0151:
             break
@@ -1732,10 +1751,11 @@ def cover(net, target, max_steps=680, budget=math.inf):
         vectors = ends - starts
         sizes = norm(vectors)
         best = None
+        finishing = None
         preferred = len(selected)
         selected.update(reserve)
         for index, i in enumerate(selected):
-            if index == preferred and best is not None:
+            if index == preferred and best is not None and (not recovering or finishing is not None):
                 break
             a, b, division = runs[nearest[i]]
             t0 = float(parameter[i])
@@ -1767,8 +1787,20 @@ def cover(net, target, max_steps=680, budget=math.inf):
             if recovering:
                 covered = np.minimum(masses, remaining)
                 finish = masses >= remaining - 1e-11
-                score = np.where(lengths <= budget,
+                affordable = lengths <= budget + 1e-12
+                score = np.where(affordable,
                                  covered * (1.0 + 0.18 * finish) / (lengths + 0.075), 0.0)
+                # Keep the shortest complete repair independently of greedy merit.
+                complete = np.flatnonzero(finish & affordable)
+                if len(complete):
+                    length = float(lengths[complete[0]])
+                    if finishing is None or length < finishing[0] - 1e-12:
+                        end = np.clip(start + length * unit, -30, 30)
+                        if clearance(start, end, starts, ends):
+                            actual = net.pop.hits(start, end)
+                            restored = float(net.pop.w[actual[uncovered[actual]]].sum())
+                            if restored >= remaining - 1e-11:
+                                finishing = (length, i, start, end, t0)
             relative = starts - start
             along = vectors @ unit
             parallel = (sizes >= 0.10) & (np.abs(along) >= 0.94 * sizes)
@@ -1793,6 +1825,17 @@ def cover(net, target, max_steps=680, budget=math.inf):
                 end = np.clip(start + length * unit, -30, 30)
                 if clearance(start, end, starts, ends):
                     best = (merit, i, start, end, t0)
+        if recovering and finishing is not None:
+            if best is None or recovery_step == max_steps - 1:
+                best = finishing
+            else:
+                greedy_km = math.dist(best[2], best[3])
+                greedy_hits = net.pop.hits(best[2], best[3])
+                greedy_gain = float(net.pop.w[greedy_hits[uncovered[greedy_hits]]].sum())
+                projected = greedy_km * remaining / max(greedy_gain, 1e-15)
+                if (greedy_gain >= remaining - 1e-11 or finishing[0] <= 1.12 * projected
+                        or budget - greedy_km < 0.0151):
+                    best = finishing
         if best is None:
             break
         _, i, start, end, t = best
@@ -1935,9 +1978,12 @@ def build_network(people, peaks, city=None):
                     best = (violation, length), checked
                     net = checked
     if best[0][0] <= EPS and net.mass >= target - 1e-11:
+        original = net
         net = solver.drop_and_recover(net, target, max_trials=14)
+        recovered = net is not original
         trial = Network(pop, list(net.xy), sorted(net.links))
-        if solver.merge_spurs(trial, target) > 0.0005:
+        merged = solver.merge_spurs(trial, target)
+        if recovered or merged > 0.0005:
             solver.polish_geometry(trial, target, 2)
             solver.prune(trial, target, passes=2)
             baseline_km = sum(math.dist(net.xy[a], net.xy[b]) for a, b in sorted(net.links))
