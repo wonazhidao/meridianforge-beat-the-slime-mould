@@ -49,24 +49,43 @@ class Population:
         self.w = self.raw / max(self.total, 1)
         self.tree = cKDTree(self.xy)
         self.center_data = None
+        self.hit_cache = {}
 
     def hits(self, a, b):
-        length = float(norm(b - a))
-        if length <= 0.7:
-            nearby = self.tree.query_ball_point(0.5 * (a + b), R + 0.5 * length + EPS,
-                                                return_sorted=True)
+        ax, ay = float(a[0]), float(a[1])
+        bx, by = float(b[0]), float(b[1])
+        if (bx, by) < (ax, ay):
+            ax, ay, bx, by = bx, by, ax, ay
+            a, b = b, a
+        key = (ax, ay, bx, by)
+        cached = self.hit_cache.get(key)
+        if cached is not None:
+            return cached
+        dx, dy = bx - ax, by - ay
+        squared = dx * dx + dy * dy
+        length = math.sqrt(squared)
+        if length <= 2.4:
+            nearby = self.tree.query_ball_point(((ax + bx) * 0.5, (ay + by) * 0.5),
+                                                R + 0.5 * length + EPS, return_sorted=True)
             ids = np.asarray(nearby, dtype=np.intp)
         else:
-            count = math.ceil(length / 1.4)
-            samples = a + np.linspace(0, 1, count + 1)[:, None] * (b - a)
+            count = math.ceil(length / 1.8)
+            samples = a + (np.arange(count + 1) / count)[:, None] * (b - a)
             nearby = self.tree.query_ball_point(samples, math.hypot(R, length / (2 * count)) + EPS,
                                                 return_sorted=False)
-            ids = np.asarray(sorted(set().union(*nearby)), dtype=np.intp)
-        if not len(ids):
-            return ids
-        points = self.xy[ids]
-        _, feet = project(points, a, b)
-        return ids[np.sum((points - feet) ** 2, axis=1) <= R * R + 1e-12]
+            ids = np.unique(np.concatenate([np.asarray(row, dtype=np.intp) for row in nearby]))
+        if len(ids):
+            x = self.xy[ids, 0] - ax
+            y = self.xy[ids, 1] - ay
+            if squared > 1e-24:
+                t = np.minimum(1.0, np.maximum(0.0, (x * dx + y * dy) / squared))
+                x -= t * dx
+                y -= t * dy
+            ids = ids[x * x + y * y <= R * R + 1e-12]
+        if len(self.hit_cache) >= 32768:
+            self.hit_cache.clear()
+        self.hit_cache[key] = ids
+        return ids
 
     def dense_points(self, middle, uncovered, count):
         ids = np.asarray(sorted(self.tree.query_ball_point(middle, 1.5)), dtype=np.intp)
@@ -1606,9 +1625,11 @@ class Backbone:
             trial.mass = net.mass
             trial.edit([e], [])
             if trial.mass < floor:
-                cover(trial, floor, max_steps=5, budget=-neg_km - 0.25)
+                cover(trial, floor, max_steps=5, budget=total - km - 0.25)
             if trial.mass < floor - 1e-11:
                 continue
+            if deficit > 1e-11:
+                self.polish_geometry(trial, floor, 1, spur_only=True)
             xy, links = planarize(trial.xy, trial.links, self.k)
             rounded = [np.array([round(float(x), 9) for x in point]) for point in xy]
             candidate = Network(self.pop, rounded, links)
@@ -1684,27 +1705,103 @@ def cover(net, target, max_steps=680, budget=math.inf):
                 from scipy.sparse import vstack
                 centers = np.vstack((centers, extra))
                 disks = vstack((disks, extra_disks), format='csr')
+    # Coverage only grows during this search. Empty disks cannot become useful.
+    initial_gain = disks @ (net.pop.w * (net.count == 0))
+    active = np.flatnonzero(initial_gain > 1e-12)
+    if not len(active):
+        return
+    centers, disks = centers[active], disks[active]
+    initial_gain = initial_gain[active]
+    cx, cy = centers[:, 0], centers[:, 1]
+    center_tree = None if recovering else cKDTree(centers)
+    ridge_cells = np.floor((centers + 30.0) / 0.62).astype(np.int32)
+    ridge_cells = ridge_cells[:, 0] * 128 + ridge_cells[:, 1]
     best_distance = np.full(len(centers), np.inf)
     nearest = np.zeros(len(centers), dtype=np.intp)
     parameter = np.zeros(len(centers))
     runs = []
+    weights = net.pop.w
+    first_mask = np.zeros(len(weights), dtype=bool)
+    disk_ptr, disk_ids = disks.indptr, disks.indices
+    residual = np.zeros_like(weights)
+
+    def ray_profile(origin, unit, hits, reach):
+        delta = net.pop.xy[hits] - origin
+        lateral = cross(unit, delta)
+        arrival = np.maximum(0.0, delta @ unit - np.sqrt(np.maximum(0.0, R * R - lateral * lateral)))
+        order = np.argsort(arrival, kind='stable')
+        arrival = arrival[order]
+        lengths = np.clip(arrival + 0.00022, 0.0151, reach)
+        cumulative = np.cumsum(weights[hits[order]])
+        # A buffered endpoint can reach several population points at once.
+        last = np.searchsorted(arrival, lengths + 1e-12, side='right') - 1
+        masses = cumulative[np.maximum(last, 0)]
+        keep = np.r_[True, lengths[1:] > lengths[:-1] + 1e-12]
+        return lengths[keep], masses[keep]
+
+    def shortlist(values, count):
+        if len(values) <= 3 * count:
+            return top(values, count)
+        boundary = np.partition(values, len(values) - count)[len(values) - count]
+        above = np.flatnonzero(values > boundary)
+        ties = np.flatnonzero(values == boundary)[:count - len(above)]
+        chosen = np.concatenate((above, ties))
+        return chosen[top(values[chosen], count)]
 
     def register(a, b):
         index = len(runs)
         runs.append((a, b, []))
-        t, feet = project(centers, net.xy[a], net.xy[b])
-        sq = np.sum((centers - feet)**2, axis=1)
+        x, y = net.xy[a]
+        dx, dy = net.xy[b] - net.xy[a]
+        rx, ry = cx - x, cy - y
+        t = np.minimum(1.0, np.maximum(0.0, (rx * dx + ry * dy) / max(dx * dx + dy * dy, 1e-24)))
+        rx -= t * dx
+        ry -= t * dy
+        sq = rx * rx + ry * ry
         use = sq < best_distance - 1e-12
         best_distance[use], nearest[use], parameter[use] = sq[use], index, t[use]
 
     for a, b in sorted(net.links):
         register(a, b)
+    fallback = None
+    initial_budget = budget
+
+    def completed_repair(choice):
+        _, i, start, end, t = choice
+        xy = list(net.xy)
+        links = set(net.links)
+        host = int(nearest[i])
+        a, b, division = runs[host]
+        extra = None
+        if t <= EPS:
+            root = a
+        elif t >= 1 - EPS:
+            root = b
+        else:
+            root = next((u for s, u in division if abs(s - t) < EPS), None)
+            if root is None:
+                root = len(xy)
+                xy.append(start)
+                extra = (t, root)
+        leaf = len(xy)
+        xy.append(end)
+        links.add(edge(root, leaf))
+        for index, (u, v, splits) in enumerate(runs):
+            if index == host and extra is not None:
+                splits = [*splits, extra]
+            if splits:
+                chain = [u] + [node for _, node in sorted(splits)] + [v]
+                links.remove(edge(u, v))
+                links.update(edge(x, y) for x, y in zip(chain, chain[1:]))
+        return Network(net.pop, xy, sorted(links))
+
     for recovery_step in range(max_steps):
         remaining = target - net.mass
         if remaining <= (1e-11 if recovering else 1e-10) or budget < 0.0151:
             break
         uncovered = net.count == 0
-        gain = disks @ (net.pop.w * uncovered)
+        np.multiply(weights, uncovered, out=residual)
+        gain = initial_gain if recovery_step == 0 else disks @ residual
         distance = np.sqrt(best_distance)
         ids = np.flatnonzero((gain > 1e-12) & (distance > 1e-5))
         if not len(ids):
@@ -1730,7 +1827,8 @@ def cover(net, target, max_steps=680, budget=math.inf):
                     if len(cells) >= 10:
                         break
         for offset, exponent in ((0.34, 1.0), (1.1, 0.77), (0.09, 1.0)):
-            order = ids[top(gain[ids] / (distance[ids] + offset)**exponent, 135)]
+            priority = gain[ids] / (distance[ids] + offset)**exponent
+            order = ids[shortlist(priority, 180)]
             ridges = []
             cells = set()
             for i in order:
@@ -1738,7 +1836,7 @@ def cover(net, target, max_steps=680, budget=math.inf):
                 if len(ridges) < 7 and all(math.dist(point, other) >= 1.85 for other in ridges):
                     ridges.append(point)
                     selected[int(i)] = None
-                cell = tuple(np.floor(point / 0.62).astype(int))
+                cell = int(ridge_cells[i])
                 if cell not in cells:
                     cells.add(cell)
                     if len(cells) <= 7:
@@ -1747,11 +1845,33 @@ def cover(net, target, max_steps=680, budget=math.inf):
                         reserve[int(i)] = None
                 if len(ridges) >= 7 and len(cells) >= 24:
                     break
+        if not recovering:
+            # Combine frontier efficiency with broader, high-mass ridge candidates.
+            frontier = np.maximum(0.08, distance[ids] - 0.62 * R)
+            capped = np.minimum(gain[ids], remaining)
+            for priority, spacing, limit in ((capped / (frontier + 0.46)**0.88, 1.15, 6),
+                                             (capped / (distance[ids] + 1.35)**0.58, 1.55, 4)):
+                ridges = []
+                seen_cells = set()
+                for i in ids[shortlist(priority, 192)]:
+                    cell = int(ridge_cells[i])
+                    if cell in seen_cells:
+                        continue
+                    seen_cells.add(cell)
+                    point = centers[i]
+                    if all(math.dist(point, other) >= spacing for other in ridges):
+                        ridges.append(point)
+                        selected[int(i)] = None
+                        if len(ridges) == limit:
+                            break
         starts, ends = net.geometry()
         vectors = ends - starts
         sizes = norm(vectors)
         best = None
         finishing = None
+        best_ray_rate = 0.0
+        corridor_seeds = []
+        bend = None
         preferred = len(selected)
         selected.update(reserve)
         for index, i in enumerate(selected):
@@ -1771,18 +1891,21 @@ def cover(net, target, max_steps=680, budget=math.inf):
                     reach = math.dist(centers[i], start)
                 if reach < 0.0151 or reach > budget + R + EPS:
                     continue
+            if reach < 0.0151:
+                continue
             unit = (centers[i] - start) / reach
             h = net.pop.hits(start, centers[i])
             h = h[uncovered[h]]
             if not len(h):
                 continue
-            delta = net.pop.xy[h] - start
-            arrive = np.maximum(0, delta @ unit - np.sqrt(np.maximum(0, R * R - cross(unit, delta)**2)))
-            order = np.argsort(arrive, kind='stable')
-            if reach < 0.0151:
-                continue
-            lengths = np.clip(arrive[order] + 0.00022, 0.0151, reach)
-            masses = np.cumsum(net.pop.w[h[order]])
+            lengths, masses = ray_profile(start, unit, h, reach)
+            if recovering and reach > budget and budget >= 0.0151:
+                endpoint = np.clip(start + budget * unit, -30, 30)
+                actual = net.pop.hits(start, endpoint)
+                affordable_mass = float(residual[actual].sum())
+                keep = lengths < budget - 1e-12
+                lengths = np.r_[lengths[keep], budget]
+                masses = np.r_[masses[keep], affordable_mass]
             score = (np.minimum(masses, remaining) + 0.035 * np.maximum(0, masses - remaining)) / (lengths + 0.35)**0.94
             if recovering:
                 covered = np.minimum(masses, remaining)
@@ -1801,6 +1924,26 @@ def cover(net, target, max_steps=680, budget=math.inf):
                             restored = float(net.pop.w[actual[uncovered[actual]]].sum())
                             if restored >= remaining - 1e-11:
                                 finishing = (length, i, start, end, t0)
+            if not recovering:
+                # Compare bends against the best feasible useful gain per km on every sampled ray.
+                rates = np.minimum(masses, remaining) / lengths
+                contenders = np.flatnonzero(rates > best_ray_rate + 1e-15)
+                if len(contenders):
+                    for j in contenders[top(rates[contenders], len(contenders))]:
+                        if rates[j] <= best_ray_rate + 1e-15:
+                            break
+                        endpoint = np.clip(start + lengths[j] * unit, -30, 30)
+                        if clearance(start, endpoint, starts, ends):
+                            actual = net.pop.hits(start, endpoint)
+                            rate = min(remaining, float(residual[actual].sum())) / math.dist(start, endpoint)
+                            best_ray_rate = max(best_ray_rate, rate)
+                if reach >= 0.18 and remaining > 0.00015:
+                    peak = int(np.argmax(score))
+                    shoulder = int(np.searchsorted(masses, 0.72 * min(remaining, float(masses[-1]))))
+                    corridor_seeds.append((float(score[peak]), int(i), start, t0, unit, reach,
+                                           float(lengths[peak]), float(lengths[shoulder])))
+            if best is not None and float(np.max(score)) <= best[0]:
+                continue
             relative = starts - start
             along = vectors @ unit
             parallel = (sizes >= 0.10) & (np.abs(along) >= 0.94 * sizes)
@@ -1825,22 +1968,139 @@ def cover(net, target, max_steps=680, budget=math.inf):
                 end = np.clip(start + length * unit, -30, 30)
                 if clearance(start, end, starts, ends):
                     best = (merit, i, start, end, t0)
-        if recovering and finishing is not None:
+        if not recovering and corridor_seeds:
+            # Search a bounded, spatially diverse set of first legs.
+            seeds = []
+            for seed in sorted(corridor_seeds, key=lambda item: (-item[0], item[1])):
+                if all(math.dist(centers[seed[1]], centers[other[1]]) >= 0.85 for other in seeds):
+                    seeds.append(seed)
+                    if len(seeds) == 7:
+                        break
+            winning_rate = best_ray_rate
+            for _, i, start, t0, unit, reach, peak_length, shoulder_length in seeds:
+                if remaining <= winning_rate * (min(peak_length, shoulder_length, reach) + 0.0151):
+                    continue
+                c1 = centers[i]
+                nearby = np.asarray(center_tree.query_ball_point(c1, 2.5, return_sorted=True), dtype=np.intp)
+                nearby = nearby[gain[nearby] > 1e-12]
+                if not len(nearby):
+                    continue
+                offsets = centers[nearby] - c1
+                gaps = norm(offsets)
+                keep = (gaps >= 0.60) & ((offsets @ unit) >= -0.40 * gaps)
+                nearby, gaps = nearby[keep], gaps[keep]
+                if not len(nearby):
+                    continue
+                # Retain both efficient neighbors and dense, farther clusters.
+                priority = gain[nearby] / (gaps + 0.38)**0.72
+                pool = np.unique(np.r_[nearby[shortlist(priority, 36)],
+                                       nearby[shortlist(gain[nearby], 20)]])
+                mids = []
+                for length in (peak_length, shoulder_length, reach):
+                    if length >= 0.0151 and all(abs(length - old) >= 0.085 for old in mids):
+                        mids.append(length)
+                for first_km in mids:
+                    if remaining <= winning_rate * (first_km + 0.0151):
+                        continue
+                    mid = np.clip(start + first_km * unit, -30, 30)
+                    if not clearance(start, mid, starts, ends):
+                        continue
+                    first = net.pop.hits(start, mid)
+                    first = first[uncovered[first]]
+                    if not len(first):
+                        continue
+                    first_gain = float(weights[first].sum())
+                    if first_gain >= remaining - 1e-11:
+                        continue
+                    first_mask[first] = True
+                    # Rank disks by population still uncovered after this precise first leg.
+                    residual[first] = 0.0
+                    spans = norm(centers[pool] - mid)
+                    cosine = ((centers[pool] - mid) @ unit) / np.maximum(spans, 1e-12)
+                    eligible = (spans >= 0.10) & (cosine >= -0.25) & (cosine <= 0.9995)
+                    candidates = pool[eligible]
+                    spans = spans[eligible]
+                    if not len(candidates):
+                        residual[first] = weights[first]
+                        first_mask[first] = False
+                        continue
+                    extra = np.fromiter((residual[disk_ids[disk_ptr[q]:disk_ptr[q + 1]]].sum()
+                                         for q in candidates), dtype=float, count=len(candidates))
+                    residual[first] = weights[first]
+                    merit = np.minimum(remaining - first_gain, extra) / (spans + 0.24)**0.86
+                    second = []
+                    for pos in top(merit, len(merit)):
+                        if merit[pos] <= 1e-15:
+                            break
+                        q = int(candidates[pos])
+                        if all(math.dist(centers[q], centers[r]) >= 0.48 for r in second):
+                            second.append(q)
+                            if len(second) == 4:
+                                break
+                    for q in second:
+                        c2 = centers[q]
+                        direction = c2 - mid
+                        span = math.hypot(*direction)
+                        direction /= span
+                        h2 = net.pop.hits(mid, c2)
+                        h2 = h2[uncovered[h2] & ~first_mask[h2]]
+                        if not len(h2):
+                            continue
+                        lengths2, masses2 = ray_profile(mid, direction, h2, span)
+                        combined = first_gain + masses2
+                        total_km = first_km + lengths2
+                        rates2 = np.minimum(combined, remaining) / total_km
+                        contenders = np.flatnonzero(rates2 > winning_rate + 1e-15)
+                        if not len(contenders):
+                            continue
+                        for j in contenders[top(rates2[contenders], min(5, len(contenders)))]:
+                            if rates2[j] <= winning_rate + 1e-15:
+                                break
+                            end2 = np.clip(mid + lengths2[j] * direction, -30, 30)
+                            if not clearance(mid, end2, starts, ends):
+                                continue
+                            if not clearance(mid, end2, start[None, :], mid[None, :]):
+                                continue
+                            actual = net.pop.hits(mid, end2)
+                            actual = actual[uncovered[actual] & ~first_mask[actual]]
+                            if not len(actual):
+                                continue
+                            useful = min(remaining, first_gain + float(weights[actual].sum()))
+                            actual_rate = useful / (math.dist(start, mid) + math.dist(mid, end2))
+                            if actual_rate > winning_rate + 1e-15:
+                                winning_rate = actual_rate
+                                best = (actual_rate, i, start, end2, t0)
+                                bend = mid
+                                break
+                    first_mask[first] = False
+        if recovering:
+            spent = initial_budget - budget
+            if finishing is not None:
+                cost = spent + math.dist(finishing[2], finishing[3])
+                if fallback is None or cost < fallback[0] - 1e-10:
+                    repair = completed_repair(finishing)
+                    if repair.mass >= target - 1e-11:
+                        fallback = (cost, repair)
             if best is None or recovery_step == max_steps - 1:
-                best = finishing
-            else:
-                greedy_km = math.dist(best[2], best[3])
-                greedy_hits = net.pop.hits(best[2], best[3])
-                greedy_gain = float(net.pop.w[greedy_hits[uncovered[greedy_hits]]].sum())
-                projected = greedy_km * remaining / max(greedy_gain, 1e-15)
-                if (greedy_gain >= remaining - 1e-11 or finishing[0] <= 1.12 * projected
-                        or budget - greedy_km < 0.0151):
-                    best = finishing
+                break
+            greedy_km = math.dist(best[2], best[3])
+            greedy_hits = net.pop.hits(best[2], best[3])
+            greedy_gain = float(residual[greedy_hits].sum())
+            if greedy_gain <= 1e-12 or greedy_km > budget + 1e-12:
+                break
+            if greedy_gain >= remaining - 1e-11:
+                cost = spent + greedy_km
+                if fallback is None or cost < fallback[0] - 1e-10:
+                    repair = completed_repair(best)
+                    if repair.mass >= target - 1e-11:
+                        fallback = (cost, repair)
+                break
+            if fallback is not None and spent + greedy_km + 0.0151 >= fallback[0]:
+                break
+            budget -= greedy_km
         if best is None:
             break
         _, i, start, end, t = best
-        if recovering:
-            budget -= math.dist(start, end)
         a, b, division = runs[nearest[i]]
         if t <= EPS:
             root = a
@@ -1851,9 +2111,21 @@ def cover(net, target, max_steps=680, budget=math.inf):
             if root is None:
                 root = net.append(start)
                 division.append((t, root))
-        leaf = net.append(end)
-        net.edit([], [(root, leaf)])
-        register(root, leaf)
+        if bend is None:
+            leaf = net.append(end)
+            net.edit([], [(root, leaf)])
+            register(root, leaf)
+        else:
+            middle = net.append(bend)
+            leaf = net.append(end)
+            net.edit([], [(root, middle), (middle, leaf)])
+            register(root, middle)
+            register(middle, leaf)
+    if recovering and fallback is not None:
+        repair = fallback[1]
+        net.xy, net.adj, net.links = repair.xy, repair.adj, repair.links
+        net.count, net.mass = repair.count, repair.mass
+        return
     for a, b, division in runs:
         if division:
             chain = [a] + [u for _, u in sorted(division)] + [b]
