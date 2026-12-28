@@ -1641,8 +1641,12 @@ class Backbone:
             trial.count = net.count.copy()
             trial.mass = net.mass
             trial.edit([e], [])
-            if trial.mass < floor:
-                cover(trial, floor, max_steps=5, budget=total - km - 0.25)
+            if trial.mass < floor - 1e-11:
+                repair_budget = total - km - 0.25
+                if repair_budget < 0.0151:
+                    continue
+                steps = min(5, 1 + int((repair_budget + 1e-10) / 0.0151))
+                cover(trial, floor, max_steps=steps, budget=repair_budget)
             if trial.mass < floor - 1e-11:
                 continue
             if deficit > 1e-11:
@@ -1684,17 +1688,25 @@ def cover(net, target, max_steps=680, budget=math.inf):
     if recovering:
         if budget < 0.0151:
             return
-        gain = disks @ (net.pop.w * (net.count == 0))
-        valid = np.flatnonzero(gain > 1e-12)
-        if not len(valid):
-            return
         starts, ends = net.geometry()
         samples = []
         for a, b in zip(starts, ends):
             n = max(1, math.ceil(math.dist(a, b) / 0.65))
             samples.append(np.linspace(a, b, n + 1))
         tree = cKDTree(np.vstack(samples))
-        approx = tree.query(centers[valid], k=1)[0]
+        missing = np.flatnonzero(net.count == 0)
+        radius = math.hypot(budget + R, 0.325) + EPS
+        # Every affordable repair stays within budget of the original track.
+        # Include all uncovered people in that envelope, even outside the box.
+        gaps = tree.query(net.pop.xy[missing], k=1, distance_upper_bound=radius + EPS)[0]
+        reachable_mass = float(net.pop.w[missing[gaps <= radius + EPS]].sum())
+        if reachable_mass + 1e-10 < target - net.mass:
+            return
+        gain = disks @ (net.pop.w * (net.count == 0))
+        valid = np.flatnonzero(gain > 1e-12)
+        if not len(valid):
+            return
+        approx = tree.query(centers[valid], k=1, distance_upper_bound=radius + EPS)[0]
         reachable = approx <= math.hypot(budget + R, 0.325) + EPS
         valid, approx = valid[reachable], approx[reachable]
         if not len(valid):
@@ -1707,11 +1719,13 @@ def cover(net, target, max_steps=680, budget=math.inf):
                                valid[top(gain[valid], 80)]])
         centers, disks = centers[pool], disks[pool]
         # Include isolated uncovered points whose coverage disks nearly touch track.
-        missing = np.flatnonzero(net.count == 0)
         if len(missing):
             points = np.clip(net.pop.xy[missing], -30, 30)
-            gap = tree.query(points, k=1)[0]
-            eligible = np.flatnonzero(gap <= math.hypot(budget + R, 0.325) + EPS)
+            gap = gaps.copy()
+            clipped = np.any(points != net.pop.xy[missing], axis=1)
+            if clipped.any():
+                gap[clipped] = tree.query(points[clipped], k=1, distance_upper_bound=radius + EPS)[0]
+            eligible = np.flatnonzero(gap <= radius)
             if len(eligible):
                 cost = np.maximum(0.0151, gap[eligible] - R)
                 weight = np.minimum(net.pop.w[missing[eligible]], target - net.mass)
@@ -1767,6 +1781,37 @@ def cover(net, target, max_steps=680, budget=math.inf):
         ties = np.flatnonzero(values == boundary)[:count - len(above)]
         chosen = np.concatenate((above, ties))
         return chosen[top(values[chosen], count)]
+
+    def second_hits(mid, second, uncovered):
+        # One batched spatial query for all second legs. Each enclosing
+        # ball contains the complete R-neighborhood of its segment.
+        endpoints = centers[second]
+        radii = R + 0.5 * norm(endpoints - mid) + EPS
+        rows = net.pop.tree.query_ball_point(0.5 * (endpoints + mid), radii,
+                                             return_sorted=True)
+        counts = np.fromiter(map(len, rows), dtype=np.intp, count=len(rows))
+        if not counts.sum():
+            return [np.empty(0, dtype=np.intp)] * len(second)
+        ids = np.fromiter((j for row in rows for j in row), dtype=np.intp,
+                          count=int(counts.sum()))
+        use = uncovered[ids] & ~first_mask[ids]
+        leg = np.repeat(np.arange(len(second)), counts)[use]
+        ids = ids[use]
+        reverse = ((endpoints[:, 0] < mid[0]) |
+                   ((endpoints[:, 0] == mid[0]) & (endpoints[:, 1] < mid[1])))
+        origins = np.where(reverse[:, None], endpoints, mid)
+        vectors2 = np.where(reverse[:, None], mid, endpoints) - origins
+        dx, dy = vectors2[:, 0], vectors2[:, 1]
+        squared = dx * dx + dy * dy
+        x = net.pop.xy[ids, 0] - origins[leg, 0]
+        y = net.pop.xy[ids, 1] - origins[leg, 1]
+        t = np.minimum(1.0, np.maximum(0.0, (x * dx[leg] + y * dy[leg]) / squared[leg]))
+        x -= t * dx[leg]
+        y -= t * dy[leg]
+        inside = x * x + y * y <= R * R + 1e-12
+        ids = ids[inside]
+        boundaries = np.bincount(leg[inside], minlength=len(second)).cumsum()
+        return [ids[lo:hi] for lo, hi in zip([0, *boundaries[:-1]], boundaries)]
 
     def register(a, b):
         index = len(runs)
@@ -1928,7 +1973,8 @@ def cover(net, target, max_steps=680, budget=math.inf):
                 keep = lengths < budget - 1e-12
                 lengths = np.r_[lengths[keep], budget]
                 masses = np.r_[masses[keep], affordable_mass]
-            score = (np.minimum(masses, remaining) + 0.035 * np.maximum(0, masses - remaining)) / (lengths + 0.35)**0.94
+            if not recovering:
+                score = (np.minimum(masses, remaining) + 0.035 * np.maximum(0, masses - remaining)) / (lengths + 0.35)**0.94
             if recovering:
                 covered = np.minimum(masses, remaining)
                 finish = masses >= remaining - 1e-11
@@ -2073,15 +2119,18 @@ def cover(net, target, max_steps=680, budget=math.inf):
                             second.append(q)
                             if len(second) == 4:
                                 break
-                    for q in second:
+                    batches = second_hits(mid, second, uncovered) if second else ()
+                    for q, h2 in zip(second, batches):
+                        if not len(h2):
+                            continue
+                        # Even collecting every hit at minimum length must win.
+                        upper_gain = min(remaining, first_gain + float(weights[h2].sum()))
+                        if upper_gain + 1e-13 <= winning_rate * (first_km + 0.0151):
+                            continue
                         c2 = centers[q]
                         direction = c2 - mid
                         span = math.hypot(*direction)
                         direction /= span
-                        h2 = net.pop.hits(mid, c2)
-                        h2 = h2[uncovered[h2] & ~first_mask[h2]]
-                        if not len(h2):
-                            continue
                         lengths2, masses2 = ray_profile(mid, direction, h2, span)
                         combined = first_gain + masses2
                         total_km = first_km + lengths2
@@ -2166,6 +2215,8 @@ def cover(net, target, max_steps=680, budget=math.inf):
                         fallback = (spent + cost, repair)
                         break
             if best is None or recovery_step == max_steps - 1:
+                break
+            if fallback is not None and spent + 0.0151 >= fallback[0] - 1e-10:
                 break
             greedy_km = math.dist(best[2], best[3])
             greedy_hits = net.pop.hits(best[2], best[3])
