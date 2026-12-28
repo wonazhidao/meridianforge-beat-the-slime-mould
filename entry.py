@@ -123,6 +123,7 @@ class Network:
         self.adj = [set() for _ in self.xy]
         self.links = {}
         self.count = np.zeros(len(pop.w), dtype=np.int32)
+        self._mask = np.zeros(len(pop.w), dtype=bool)
         self.mass = 0.0
         self.edit((), links)
 
@@ -185,10 +186,19 @@ class Network:
         return True
 
     def marginal(self, old, new):
-        gain = new[self.count[new] == 0]
-        unique = old[self.count[old] == 1]
-        loss = np.setdiff1d(unique, new, assume_unique=True)
-        return float(self.pop.w[gain].sum() - self.pop.w[loss].sum())
+        cnt = self.count
+        w = self.pop.w
+        gain = float(w[new[cnt[new] == 0]].sum()) if len(new) else 0.0
+        unique = old[cnt[old] == 1]
+        if not len(unique):
+            return gain
+        if not len(new):
+            return gain - float(w[unique].sum())
+        m = self._mask
+        m[new] = True
+        loss = float(w[unique[~m[unique]]].sum())
+        m[new] = False
+        return gain - loss
 
     def geometry(self):
         p = np.asarray(self.xy)
@@ -1591,13 +1601,19 @@ class Backbone:
         mean, critical, total, _, _, bridges = self.stats(net.xy, net.links)
         if mean > self.detour + EPS or critical > self.bridge * total + EPS:
             return net
-        order = sorted((-math.dist(net.xy[a], net.xy[b]), (a, b))
-                       for a, b in net.links)
+        def longest(current):
+            return iter(sorted((-math.dist(current.xy[a], current.xy[b]), (a, b))
+                               for a, b in current.links))
+
+        order = longest(net)
         trials = 0
-        for neg_km, e in order:
-            if trials >= max_trials or neg_km > -0.50:
+        attempted = set()
+        while trials < max_trials:
+            item = next(order, None)
+            if item is None or item[0] > -0.50:
                 break
-            if e not in net.links:
+            neg_km, e = item
+            if e in attempted:
                 continue
             a, b = e
             leaf = any(u >= self.k and len(net.adj[u]) == 1 for u in e)
@@ -1618,6 +1634,7 @@ class Backbone:
             if d > self.detour + EPS or cut > self.bridge * km + EPS:
                 continue
             trials += 1
+            attempted.add(e)
             trial = Network(self.pop, net.xy, ())
             trial.adj = [neighbors.copy() for neighbors in net.adj]
             trial.links = net.links.copy()
@@ -1640,9 +1657,11 @@ class Backbone:
             if (km > total - 0.25 or d > self.detour + EPS
                     or cut > self.bridge * km + EPS):
                 continue
-            fresh = sorted(candidate.links.keys() - remaining_links)
-            unchanged = sorted(candidate.links.keys() & remaining_links)
             coords = np.asarray(candidate.xy)
+            moved = set(np.flatnonzero(norm(coords[:len(net.xy)] - np.asarray(net.xy)) > 1e-8))
+            unchanged = sorted((u, v) for u, v in candidate.links.keys() & remaining_links
+                               if u not in moved and v not in moved)
+            fresh = sorted(candidate.links.keys() - set(unchanged))
             es = np.asarray(unchanged, dtype=np.intp).reshape(-1, 2)
             starts, ends = coords[es[:, 0]], coords[es[:, 1]]
             for u, v in fresh:
@@ -1653,6 +1672,7 @@ class Backbone:
             else:
                 net = candidate
                 mean, critical, total, bridges = d, cut, km, new_bridges
+                order = longest(net)
         return net
 
 
@@ -1766,29 +1786,30 @@ def cover(net, target, max_steps=680, budget=math.inf):
     fallback = None
     initial_budget = budget
 
-    def completed_repair(choice):
-        _, i, start, end, t = choice
+    def completed_repair(choice, second=None):
         xy = list(net.xy)
         links = set(net.links)
-        host = int(nearest[i])
-        a, b, division = runs[host]
-        extra = None
-        if t <= EPS:
-            root = a
-        elif t >= 1 - EPS:
-            root = b
-        else:
-            root = next((u for s, u in division if abs(s - t) < EPS), None)
-            if root is None:
-                root = len(xy)
-                xy.append(start)
-                extra = (t, root)
-        leaf = len(xy)
-        xy.append(end)
-        links.add(edge(root, leaf))
-        for index, (u, v, splits) in enumerate(runs):
-            if index == host and extra is not None:
-                splits = [*splits, extra]
+        divisions = {}
+        choices = (choice,) if second is None else (choice, second)
+        for _, i, start, end, t in choices:
+            host = int(nearest[i])
+            a, b, original = runs[host]
+            division = divisions.setdefault(host, list(original))
+            if t <= EPS:
+                root = a
+            elif t >= 1 - EPS:
+                root = b
+            else:
+                root = next((u for s, u in division if abs(s - t) < EPS), None)
+                if root is None:
+                    root = len(xy)
+                    xy.append(start)
+                    division.append((t, root))
+            leaf = len(xy)
+            xy.append(end)
+            links.add(edge(root, leaf))
+        for index, (u, v, original) in enumerate(runs):
+            splits = divisions.get(index, original)
             if splits:
                 chain = [u] + [node for _, node in sorted(splits)] + [v]
                 links.remove(edge(u, v))
@@ -1869,6 +1890,7 @@ def cover(net, target, max_steps=680, budget=math.inf):
         sizes = norm(vectors)
         best = None
         finishing = None
+        repair_rays = []
         best_ray_rate = 0.0
         corridor_seeds = []
         bend = None
@@ -1913,6 +1935,20 @@ def cover(net, target, max_steps=680, budget=math.inf):
                 affordable = lengths <= budget + 1e-12
                 score = np.where(affordable,
                                  covered * (1.0 + 0.18 * finish) / (lengths + 0.075), 0.0)
+                # Retain complementary partial repairs before greedy selection.
+                if recovery_step == 0:
+                    partial = np.flatnonzero(affordable & ~finish & (masses > 1e-12)
+                                             & (lengths <= budget - 0.0151))
+                    if len(partial):
+                        picks = {int(partial[np.argmax(score[partial])]), int(partial[-1])}
+                        for fraction in (0.35, 0.60, 0.82):
+                            pos = int(np.searchsorted(masses[partial], fraction * remaining))
+                            if pos < len(partial):
+                                picks.add(int(partial[pos]))
+                        for j in sorted(picks):
+                            length = float(lengths[j])
+                            repair_rays.append((float(masses[j]), length, i, start,
+                                                np.clip(start + length * unit, -30, 30), t0))
                 # Keep the shortest complete repair independently of greedy merit.
                 complete = np.flatnonzero(finish & affordable)
                 if len(complete):
@@ -2081,6 +2117,54 @@ def cover(net, target, max_steps=680, budget=math.inf):
                     repair = completed_repair(finishing)
                     if repair.mass >= target - 1e-11:
                         fallback = (cost, repair)
+            if repair_rays:
+                # Bound the pair search while retaining a range of coverage gains.
+                ranked = sorted(repair_rays, key=lambda r: (-r[0] / (r[1] + 0.055), r[1], r[2]))
+                pool = {}
+                for ray in ranked[:18] + sorted(repair_rays, key=lambda r: (-r[0], r[1], r[2]))[:10]:
+                    pool[(ray[2], ray[1])] = ray
+                for fraction in (0.25, 0.45, 0.65, 0.85):
+                    eligible = [r for r in repair_rays if r[0] >= fraction * remaining]
+                    for ray in sorted(eligible, key=lambda r: (r[1], -r[0], r[2]))[:4]:
+                        pool[(ray[2], ray[1])] = ray
+                rays = []
+                limit = budget if fallback is None else min(budget, fallback[0] - spent)
+                for _, length, i, start, end, t0 in sorted(pool.values(), key=lambda r: (r[1], r[2])):
+                    if length + 0.0151 > limit or not clearance(start, end, starts, ends):
+                        continue
+                    hits = net.pop.hits(start, end)
+                    hits = hits[uncovered[hits]]
+                    mass = float(weights[hits].sum())
+                    if mass > 1e-12:
+                        rays.append((length, mass, hits, (length, i, start, end, t0)))
+                pairs = []
+                for x, (lx, mx, hx, rx) in enumerate(rays):
+                    for y in range(x + 1, len(rays)):
+                        ly, my, hy, ry = rays[y]
+                        cost = lx + ly
+                        if cost > limit + 1e-12:
+                            break
+                        if rx[1] == ry[1] or mx + my < remaining - 1e-11:
+                            continue
+                        pairs.append((cost, x, y))
+                for cost, x, y in sorted(pairs):
+                    if fallback is not None and spent + cost >= fallback[0] - 1e-10:
+                        break
+                    _, mx, hx, rx = rays[x]
+                    _, my, hy, ry = rays[y]
+                    shared = np.intersect1d(hx, hy, assume_unique=True)
+                    if mx + my - float(weights[shared].sum()) < remaining - 1e-11:
+                        continue
+                    if not clearance(ry[2], ry[3], rx[2][None, :], rx[3][None, :]):
+                        continue
+                    if nearest[rx[1]] == nearest[ry[1]]:
+                        gap = math.dist(rx[2], ry[2])
+                        if abs(rx[4] - ry[4]) >= EPS and gap < 0.0151:
+                            continue
+                    repair = completed_repair(rx, ry)
+                    if repair.mass >= target - 1e-11:
+                        fallback = (spent + cost, repair)
+                        break
             if best is None or recovery_step == max_steps - 1:
                 break
             greedy_km = math.dist(best[2], best[3])
