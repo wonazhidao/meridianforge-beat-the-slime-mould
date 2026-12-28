@@ -8,7 +8,7 @@ from itertools import combinations
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra, minimum_spanning_tree
-from scipy.spatial import cKDTree
+from scipy.spatial import cKDTree, Delaunay, QhullError
 from scipy.spatial.distance import cdist
 
 
@@ -461,8 +461,60 @@ def start_sparse(p, solver):
     mean, critical, total, _, _, bridges = solver.stats(xy, links)
     if bridges or not math.isfinite(mean):
         return None
+    return refine_sparse(xy, links, solver, mean)
+
+
+def start_gabriel(p, solver):
+    n = len(p)
+    if n < 4 or not len(solver.euclid) or solver.euclid.min() < 0.015:
+        return None
+    if len(np.unique(p, axis=0)) != n:
+        return None
+    try:
+        triangles = Delaunay(p).simplices
+    except QhullError:
+        return None
+    links = {edge(int(u), int(v)) for tri in triangles for u, v in combinations(tri, 2)}
+    if len(links) < n:
+        return None
+    xy = list(p)
+    mean, _, _, _, _, bridges = solver.stats(xy, links)
+    if bridges or not math.isfinite(mean):
+        return None
+    es = np.asarray(sorted(links), dtype=np.intp)
+    a, b = es.T
+    lengths = norm(p[a] - p[b])
+    nearest = cKDTree(p).query(0.5 * (p[a] + p[b]), k=1)[0]
+    gabriel = nearest >= 0.5 * lengths - EPS
+    degree = np.bincount(es.ravel(), minlength=n)
     net = Network(solver.pop, xy, links)
-    cap = max(mean, min(solver.detour, 1.345))
+    cap = max(mean, solver.detour)
+    # Remove expensive non-Gabriel chords first, including exposed hull edges.
+    priority = lengths * np.where(gabriel, 1.0, 1.65)
+    for idx in top(priority, min(len(es), 240)):
+        u, v = int(a[idx]), int(b[idx])
+        if min(degree[u], degree[v]) <= 2:
+            continue
+        e = (u, v)
+        ids = net.links[e]
+        loss = float(solver.pop.w[ids[net.count[ids] == 1]].sum())
+        if 390 * min(loss, max(0.0, solver.target - net.mass + loss)) >= lengths[idx]:
+            continue
+        trial = net.links.keys() - {e}
+        d, _, _, _, _, remaining = solver.stats(xy, trial, cap=cap)
+        if d > cap or remaining:
+            continue
+        net.edit([e], [])
+        degree[u] -= 1
+        degree[v] -= 1
+        mean = d
+    return refine_sparse(net.xy, net.links, solver, mean)
+
+
+def refine_sparse(xy, links, solver, mean):
+    n = solver.k
+    net = Network(solver.pop, xy, links)
+    cap = max(mean, solver.detour)
     order = sorted((-math.dist(xy[u], xy[v]), (u, v)) for u, v in links)
     for neg_km, e in order[:48]:
         if min(len(net.adj[u]) for u in e) <= 2:
@@ -575,6 +627,8 @@ class Backbone:
             mean, bridge, length, dist, cut, _ = self.stats(net.xy, net.links, full=True)
             need_d = max(0.0, mean - self.detour)
             need_b = max(0.0, bridge - self.bridge * length)
+            # A bridge-only repair should not pay for unnecessary detour reductions.
+            bridge_only = need_d <= EPS and need_b > EPS
             if cut is None or (need_d <= EPS and need_b <= EPS):
                 break
             p = np.asarray(net.xy)
@@ -598,6 +652,8 @@ class Backbone:
             for idx in np.flatnonzero(ok & (v == w)):
                 if edge(int(u[idx]), int(v[idx])) in net.links:
                     ok[idx] = False
+            if bridge_only:
+                ok &= saved > EPS
             ids = np.flatnonzero(ok)
             if not len(ids):
                 break
@@ -615,6 +671,8 @@ class Backbone:
             def merit(detour_gain, cut_gain, distance):
                 gd = np.minimum(detour_gain, need_d) / max(0.012, need_d) if need_d > EPS else 0.0
                 gb = np.minimum(cut_gain, need_b) / max(1.0, need_b) if need_b > EPS else 0.0
+                if bridge_only:
+                    return gb / (distance + 0.16)**1.03
                 return (gd + gb) / (distance + 0.48)**0.94
 
             def distances(ids):
@@ -706,8 +764,10 @@ class Backbone:
                         continue
                 ids = net.links[e]
                 loss = float(self.pop.w[ids[net.count[ids] == 1]].sum())
-                if floor is None and 480 * loss > -neg_km + 0.10:
-                    continue
+                if floor is None:
+                    deficit = min(loss, max(0.0, self.target - net.mass + loss))
+                    if 480 * deficit > -neg_km + 0.10:
+                        continue
                 if floor is not None and net.mass - loss < floor - 1e-11:
                     continue
                 if leaf:
@@ -1550,7 +1610,7 @@ class Backbone:
             if trial.mass < floor - 1e-11:
                 continue
             xy, links = planarize(trial.xy, trial.links, self.k)
-            rounded = [np.round(point, 9) for point in xy]
+            rounded = [np.array([round(float(x), 9) for x in point]) for point in xy]
             candidate = Network(self.pop, rounded, links)
             if candidate.mass < floor - 1e-11:
                 continue
@@ -1599,9 +1659,11 @@ def cover(net, target, max_steps=680, budget=math.inf):
         if not len(valid):
             return
         capped = np.minimum(gain[valid], target - net.mass)
-        pool = np.unique(np.r_[valid[top(gain[valid] / (approx + 0.28), 320)],
-                               valid[top(capped / (approx + 0.12), 240)],
-                               valid[top(gain[valid], 96)]])
+        approach = np.maximum(0.0151, approx - R)
+        pool = np.unique(np.r_[valid[top(gain[valid] / (approx + 0.28), 260)],
+                               valid[top(capped / (approx + 0.12), 220)],
+                               valid[top(capped / (approach + 0.16), 160)],
+                               valid[top(gain[valid], 80)]])
         centers, disks = centers[pool], disks[pool]
     best_distance = np.full(len(centers), np.inf)
     nearest = np.zeros(len(centers), dtype=np.intp)
@@ -1630,6 +1692,24 @@ def cover(net, target, max_steps=680, budget=math.inf):
             break
         selected = {}
         reserve = {}
+        if recovering:
+            ids = ids[distance[ids] <= budget + R + EPS]
+            if not len(ids):
+                break
+            capped = np.minimum(gain[ids], remaining)
+            approach = np.maximum(0.0151, distance[ids] - R)
+            for priority in (capped / (distance[ids] + 0.08),
+                             capped / (approach + 0.14)):
+                cells = set()
+                for pos in top(priority, 96):
+                    i = int(ids[pos])
+                    cell = tuple(np.floor(centers[i] / 0.40).astype(int))
+                    if cell in cells:
+                        continue
+                    cells.add(cell)
+                    selected[i] = None
+                    if len(cells) >= 10:
+                        break
         for offset, exponent in ((0.34, 1.0), (1.1, 0.77), (0.09, 1.0)):
             order = ids[top(gain[ids] / (distance[ids] + offset)**exponent, 135)]
             ridges = []
@@ -1657,9 +1737,21 @@ def cover(net, target, max_steps=680, budget=math.inf):
         for index, i in enumerate(selected):
             if index == preferred and best is not None:
                 break
-            a, b, _ = runs[nearest[i]]
-            start = net.xy[a] + parameter[i] * (net.xy[b] - net.xy[a])
-            unit = (centers[i] - start) / distance[i]
+            a, b, division = runs[nearest[i]]
+            t0 = float(parameter[i])
+            start = net.xy[a] + t0 * (net.xy[b] - net.xy[a])
+            reach = float(distance[i])
+            if recovering:
+                host_length = math.dist(net.xy[a], net.xy[b])
+                anchors = [(0.0, a), (1.0, b), *division]
+                snap, node = min(anchors, key=lambda item: (abs(item[0] - t0), item[1]))
+                if abs(snap - t0) * host_length < 0.0151:
+                    t0 = snap
+                    start = net.xy[node]
+                    reach = math.dist(centers[i], start)
+                if reach < 0.0151 or reach > budget + R + EPS:
+                    continue
+            unit = (centers[i] - start) / reach
             h = net.pop.hits(start, centers[i])
             h = h[uncovered[h]]
             if not len(h):
@@ -1667,14 +1759,16 @@ def cover(net, target, max_steps=680, budget=math.inf):
             delta = net.pop.xy[h] - start
             arrive = np.maximum(0, delta @ unit - np.sqrt(np.maximum(0, R * R - cross(unit, delta)**2)))
             order = np.argsort(arrive, kind='stable')
-            if distance[i] < 0.0151:
+            if reach < 0.0151:
                 continue
-            lengths = np.clip(arrive[order] + 0.00022, 0.0151, distance[i])
+            lengths = np.clip(arrive[order] + 0.00022, 0.0151, reach)
             masses = np.cumsum(net.pop.w[h[order]])
             score = (np.minimum(masses, remaining) + 0.035 * np.maximum(0, masses - remaining)) / (lengths + 0.35)**0.94
             if recovering:
+                covered = np.minimum(masses, remaining)
+                finish = masses >= remaining - 1e-11
                 score = np.where(lengths <= budget,
-                                 np.minimum(masses, remaining) / (lengths + 0.12), 0.0)
+                                 covered * (1.0 + 0.18 * finish) / (lengths + 0.075), 0.0)
             relative = starts - start
             along = vectors @ unit
             parallel = (sizes >= 0.10) & (np.abs(along) >= 0.94 * sizes)
@@ -1698,14 +1792,13 @@ def cover(net, target, max_steps=680, budget=math.inf):
                     continue
                 end = np.clip(start + length * unit, -30, 30)
                 if clearance(start, end, starts, ends):
-                    best = (merit, i, start, end)
+                    best = (merit, i, start, end, t0)
         if best is None:
             break
-        _, i, start, end = best
+        _, i, start, end, t = best
         if recovering:
             budget -= math.dist(start, end)
         a, b, division = runs[nearest[i]]
-        t = float(parameter[i])
         if t <= EPS:
             root = a
         elif t >= 1 - EPS:
@@ -1770,6 +1863,11 @@ def build_network(people, peaks, city=None):
     sparse = start_sparse(p, solver)
     if sparse is not None and not any(sparse[1] == links for _, links in seeds):
         seeds.append(sparse)
+    gabriel = start_gabriel(p, solver)
+    if gabriel is not None and not any(
+            gabriel[1] == links and np.array_equal(gabriel[0], xy)
+            for xy, links in seeds):
+        seeds.append(gabriel)
     alternatives = []
     for xy, links in seeds:
         net = solver.augment(Network(pop, xy, links))
