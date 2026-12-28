@@ -401,6 +401,109 @@ def start_ring(p, pop=None, reward_scale=0.36, starts=10):
     return planarize(p, [edge(tour[i - 1], tour[i]) for i in range(n)], n)
 
 
+def start_sparse(p, solver):
+    n = len(p)
+    if n < 4:
+        return None
+    distances = cdist(p, p)
+    if np.any(distances[np.triu_indices(n, 1)] < 0.015):
+        return None
+    tree = minimum_spanning_tree(csr_matrix(distances)).tocoo()
+    links = {edge(int(a), int(b)) for a, b in zip(tree.row, tree.col)}
+    if len(links) != n - 1:
+        return None
+    a, b = np.triu_indices(n, 1)
+    km = distances[a, b]
+    mid = 0.5 * (p[a] + p[b])
+    nearest = cKDTree(p).query(mid, k=1)[0]
+    gabriel = nearest >= 0.5 * km - EPS
+    available = np.asarray([(int(u), int(v)) not in links for u, v in zip(a, b)])
+    xy = list(p)
+    for _ in range(min(n, 48)):
+        mean, critical, total, dist, cut, bridges = solver.stats(xy, links, full=True)
+        if cut is None:
+            return None
+        if not bridges:
+            break
+        saved = cut[a, b]
+        ids = np.flatnonzero(available & (saved > EPS))
+        if not len(ids):
+            return None
+        stretch = np.maximum(0.0, dist[a[ids], b[ids]] / km[ids] - 1.0)
+        priority = saved[ids] / (km[ids] + 0.32)
+        priority *= 1.0 + 0.20 * gabriel[ids] + 0.075 * np.minimum(stretch, 5.0)
+        coords = np.asarray(xy)
+        es = np.asarray(sorted(links), dtype=np.intp)
+        starts, ends = coords[es[:, 0]], coords[es[:, 1]]
+        best = None
+        valid = 0
+        for pos in top(priority, min(72, len(ids))):
+            idx = int(ids[pos])
+            u, v = int(a[idx]), int(b[idx])
+            if not clearance(p[u], p[v], starts, ends):
+                available[idx] = False
+                continue
+            delta = np.minimum(dist[u, solver.i] + dist[v, solver.j],
+                               dist[v, solver.i] + dist[u, solver.j]) + km[idx]
+            gain = float(np.mean(np.maximum(0.0, dist[solver.i, solver.j] - delta) / solver.euclid))
+            merit = priority[pos] * (1.0 + 0.48 * min(1.0, gain / max(0.012, mean - solver.detour)))
+            if best is None or merit > best[0]:
+                best = merit, idx, u, v
+            valid += 1
+            if valid >= 16:
+                break
+        if best is None:
+            return None
+        _, idx, u, v = best
+        available[idx] = False
+        xy, links = planarize(xy, [*sorted(links), (u, v)], n)
+        links = set(links)
+    mean, critical, total, _, _, bridges = solver.stats(xy, links)
+    if bridges or not math.isfinite(mean):
+        return None
+    net = Network(solver.pop, xy, links)
+    cap = max(mean, min(solver.detour, 1.345))
+    order = sorted((-math.dist(xy[u], xy[v]), (u, v)) for u, v in links)
+    for neg_km, e in order[:48]:
+        if min(len(net.adj[u]) for u in e) <= 2:
+            continue
+        ids = net.links[e]
+        loss = float(solver.pop.w[ids[net.count[ids] == 1]].sum())
+        if 420 * loss >= -neg_km:
+            continue
+        d, _, _, _, _, remaining = solver.stats(net.xy, net.links.keys() - {e}, cap=cap)
+        if d <= cap and not remaining:
+            net.edit([e], [])
+    for _ in range(8):
+        accepted = False
+        for saving, u, v, w, point in steiner_options(net)[:14]:
+            if len(net.adj[u]) < 3:
+                continue
+            old = {edge(u, v), edge(u, w)}
+            rest = net.links.keys() - old
+            es = np.asarray(sorted(rest), dtype=np.intp).reshape(-1, 2)
+            coords = np.asarray(net.xy)
+            starts, ends = coords[es[:, 0]], coords[es[:, 1]]
+            for node in (u, v, w):
+                if not clearance(coords[node], point, starts, ends):
+                    break
+                starts = np.vstack((starts, coords[node]))
+                ends = np.vstack((ends, point))
+            else:
+                r = net.append(point)
+                add = {edge(node, r) for node in (u, v, w)}
+                d, _, _, _, _, remaining = solver.stats(net.xy, rest | add, cap=cap)
+                if d <= cap and not remaining and net.edit(old, add, net.mass - saving / 480):
+                    accepted = True
+                    break
+                net.undo_append()
+        if not accepted:
+            break
+    xy, links = planarize(net.xy, net.links, n)
+    d, _, _, _, _, bridges = solver.stats(xy, links)
+    return (xy, links) if math.isfinite(d) and not bridges else None
+
+
 class Backbone:
     def __init__(self, peaks, pop, detour, bridge, target):
         self.k = len(peaks)
@@ -470,8 +573,8 @@ class Backbone:
     def augment(self, net, steps=54):
         for _ in range(steps):
             mean, bridge, length, dist, cut, _ = self.stats(net.xy, net.links, full=True)
-            need_d = max(0.0, mean - (self.detour - 0.003))
-            need_b = max(0.0, bridge - max(0, self.bridge - 0.0003) * length)
+            need_d = max(0.0, mean - self.detour)
+            need_b = max(0.0, bridge - self.bridge * length)
             if cut is None or (need_d <= EPS and need_b <= EPS):
                 break
             p = np.asarray(net.xy)
@@ -510,9 +613,9 @@ class Backbone:
             base = dist[:self.k]
 
             def merit(detour_gain, cut_gain, distance):
-                gd = np.minimum(detour_gain, need_d + 0.008) / max(0.032, need_d) if need_d > EPS else 0.12 * detour_gain
-                gb = np.minimum(cut_gain, need_b + 0.9) / max(4.0, need_b) if need_b > EPS else 0.0
-                return (gd + gb) / (distance + 0.80)**0.90
+                gd = np.minimum(detour_gain, need_d) / max(0.012, need_d) if need_d > EPS else 0.0
+                gb = np.minimum(cut_gain, need_b) / max(1.0, need_b) if need_b > EPS else 0.0
+                return (gd + gb) / (distance + 0.48)**0.94
 
             def distances(ids):
                 left = base[:, u[ids]].T
@@ -1069,6 +1172,131 @@ class Backbone:
             if saved < 0.00025 and sweep >= 1:
                 break
 
+    def merge_spurs(self, net, floor):
+        if not net.links or net.mass < floor - 1e-11:
+            return 0.0
+        mean, critical, total, *_ = self.stats(net.xy, net.links)
+        if mean > self.detour + EPS or critical > self.bridge * total + EPS:
+            return 0.0
+        initial = total
+        checks = 0
+        for _ in range(2):
+            changed = False
+            leaves = []
+            for u in range(self.k, len(net.xy)):
+                if len(net.adj[u]) == 1:
+                    r = next(iter(net.adj[u]))
+                    leaves.append((-math.dist(net.xy[u], net.xy[r]), u))
+            for _, u in sorted(leaves):
+                if checks >= 420:
+                    return initial - total
+                if len(net.adj[u]) != 1:
+                    continue
+                r = next(iter(net.adj[u]))
+                old = edge(r, u)
+                p = np.asarray(net.xy)
+                length = math.dist(p[r], p[u])
+                if length < 0.06:
+                    continue
+                es = np.asarray(sorted(net.links.keys() - {old}), dtype=np.intp).reshape(-1, 2)
+                if not len(es):
+                    continue
+                a, b = es.T
+                starts, ends = p[a], p[b]
+                t, feet = project(p[u], starts, ends)
+                distances = norm(feet - p[u])
+                sizes = norm(ends - starts)
+                options = []
+                seen = set()
+                for j in np.argsort(distances, kind='stable'):
+                    if distances[j] >= length - 0.0005:
+                        break
+                    v, w = int(a[j]), int(b[j])
+                    if min(t[j], 1 - t[j]) * sizes[j] < 0.0151:
+                        v = v if t[j] <= 0.5 else w
+                        if v == r or v in seen:
+                            continue
+                        seen.add(v)
+                        km = math.dist(p[u], p[v])
+                        if 0.0151 <= km < length - 0.0005:
+                            options.append((km - length, 0, v, v, None))
+                    elif distances[j] >= 0.0151:
+                        options.append((float(distances[j]) - length, 1, v, w, feet[j]))
+                others = [v for v in range(self.k, len(net.xy))
+                          if v != u and v != r and len(net.adj[v]) == 1]
+                if others:
+                    gaps = norm(p[others] - p[u])
+                    for pos in np.argsort(gaps, kind='stable')[:12]:
+                        v = others[pos]
+                        s = next(iter(net.adj[v]))
+                        if s == u:
+                            continue
+                        other_length = math.dist(p[s], p[v])
+                        before = length + other_length
+                        gap = float(gaps[pos])
+                        if gap >= before - 0.0005:
+                            continue
+                        if v not in seen and 0.0151 <= gap < length - 0.0005:
+                            options.append((gap - length, 0, v, v, None))
+                            seen.add(v)
+                        points = p[[s, v, u]]
+                        junction = fermat_point(points)
+                        for fraction in (1.0, 0.5):
+                            point = p[v] + fraction * (junction - p[v])
+                            arms = norm(points - point)
+                            cost = float(arms.sum())
+                            if arms.min() >= 0.0151 and cost < before - 0.0005:
+                                options.append((cost - before, 2, v, s, point))
+                for delta, kind, v, w, point in sorted(options, key=lambda item: item[:4])[:18]:
+                    if checks >= 420:
+                        return initial - total
+                    if critical > self.bridge * (total + delta) + EPS:
+                        continue
+                    if kind == 0:
+                        remove = (old,)
+                        add = (edge(u, v),)
+                        segments = ((p[u], p[v]),)
+                        left, right = starts, ends
+                    else:
+                        host = edge(v, w)
+                        remove = (old, host)
+                        mask = (a != host[0]) | (b != host[1])
+                        left, right = starts[mask], ends[mask]
+                        h = len(net.xy)
+                        add = (edge(u, h), edge(v, h), edge(w, h))
+                        segments = ((p[u], point), (p[v], point), (p[w], point))
+                    checks += 1
+                    clean = True
+                    for x, y in segments:
+                        if not clearance(x, y, left, right):
+                            clean = False
+                            break
+                        left = np.vstack((left, x))
+                        right = np.vstack((right, y))
+                    if not clean:
+                        continue
+                    if kind:
+                        net.append(point)
+                    trial = (net.links.keys() - set(remove)) | set(add)
+                    metrics = None
+
+                    def valid():
+                        nonlocal metrics
+                        metrics = self.stats(net.xy, trial, cap=self.detour + EPS)[:3]
+                        d, cut, km = metrics
+                        return (km < total - 0.0005 and d <= self.detour + EPS
+                                and cut <= self.bridge * km + EPS)
+
+                    if net.edit(remove, add, floor, validate=valid):
+                        mean, critical, total = metrics
+                        changed = True
+                        break
+                    if kind:
+                        net.undo_append()
+            if not changed:
+                break
+        return initial - total
+
     def compress_pairs(self, net, floor, rounds):
         for _ in range(rounds):
             p = np.asarray(net.xy)
@@ -1278,10 +1506,103 @@ class Backbone:
                 break
 
 
-def cover(net, target):
+    def drop_and_recover(self, net, floor, max_trials=14):
+        if max_trials <= 0 or not net.links or net.mass < floor - 1e-11:
+            return net
+        mean, critical, total, _, _, bridges = self.stats(net.xy, net.links)
+        if mean > self.detour + EPS or critical > self.bridge * total + EPS:
+            return net
+        order = sorted((-math.dist(net.xy[a], net.xy[b]), (a, b))
+                       for a, b in net.links)
+        trials = 0
+        for neg_km, e in order:
+            if trials >= max_trials or neg_km > -0.50:
+                break
+            if e not in net.links:
+                continue
+            a, b = e
+            leaf = any(u >= self.k and len(net.adj[u]) == 1 for u in e)
+            if e in bridges and not leaf:
+                continue
+            ids = net.links[e]
+            loss = float(self.pop.w[ids[net.count[ids] == 1]].sum())
+            deficit = floor - (net.mass - loss)
+            if deficit > 0.018 + 1e-11:
+                continue
+            remaining_links = net.links.keys() - {e}
+            if not remaining_links:
+                continue
+            if leaf:
+                d, cut, km = mean, critical, total + neg_km
+            else:
+                d, cut, km = self.stats(net.xy, remaining_links, cap=self.detour + EPS)[:3]
+            if d > self.detour + EPS or cut > self.bridge * km + EPS:
+                continue
+            trials += 1
+            trial = Network(self.pop, net.xy, ())
+            trial.adj = [neighbors.copy() for neighbors in net.adj]
+            trial.links = net.links.copy()
+            trial.count = net.count.copy()
+            trial.mass = net.mass
+            trial.edit([e], [])
+            if trial.mass < floor:
+                cover(trial, floor, max_steps=5, budget=-neg_km - 0.25)
+            if trial.mass < floor - 1e-11:
+                continue
+            xy, links = planarize(trial.xy, trial.links, self.k)
+            rounded = [np.round(point, 9) for point in xy]
+            candidate = Network(self.pop, rounded, links)
+            if candidate.mass < floor - 1e-11:
+                continue
+            d, cut, km, _, _, new_bridges = self.stats(
+                candidate.xy, candidate.links, cap=self.detour + EPS)
+            if (km > total - 0.25 or d > self.detour + EPS
+                    or cut > self.bridge * km + EPS):
+                continue
+            fresh = sorted(candidate.links.keys() - remaining_links)
+            unchanged = sorted(candidate.links.keys() & remaining_links)
+            coords = np.asarray(candidate.xy)
+            es = np.asarray(unchanged, dtype=np.intp).reshape(-1, 2)
+            starts, ends = coords[es[:, 0]], coords[es[:, 1]]
+            for u, v in fresh:
+                if not clearance(coords[u], coords[v], starts, ends):
+                    break
+                starts = np.vstack((starts, coords[u]))
+                ends = np.vstack((ends, coords[v]))
+            else:
+                net = candidate
+                mean, critical, total, bridges = d, cut, km, new_bridges
+        return net
+
+
+def cover(net, target, max_steps=680, budget=math.inf):
     if net.mass >= target or not len(net.pop.xy) or not net.links:
         return
     centers, disks = net.pop.centers()
+    recovering = math.isfinite(budget)
+    if recovering:
+        if budget < 0.0151:
+            return
+        gain = disks @ (net.pop.w * (net.count == 0))
+        valid = np.flatnonzero(gain > 1e-12)
+        if not len(valid):
+            return
+        starts, ends = net.geometry()
+        samples = []
+        for a, b in zip(starts, ends):
+            n = max(1, math.ceil(math.dist(a, b) / 0.65))
+            samples.append(np.linspace(a, b, n + 1))
+        tree = cKDTree(np.vstack(samples))
+        approx = tree.query(centers[valid], k=1)[0]
+        reachable = approx <= math.hypot(budget + R, 0.325) + EPS
+        valid, approx = valid[reachable], approx[reachable]
+        if not len(valid):
+            return
+        capped = np.minimum(gain[valid], target - net.mass)
+        pool = np.unique(np.r_[valid[top(gain[valid] / (approx + 0.28), 320)],
+                               valid[top(capped / (approx + 0.12), 240)],
+                               valid[top(gain[valid], 96)]])
+        centers, disks = centers[pool], disks[pool]
     best_distance = np.full(len(centers), np.inf)
     nearest = np.zeros(len(centers), dtype=np.intp)
     parameter = np.zeros(len(centers))
@@ -1297,9 +1618,9 @@ def cover(net, target):
 
     for a, b in sorted(net.links):
         register(a, b)
-    for _ in range(680):
+    for _ in range(max_steps):
         remaining = target - net.mass
-        if remaining <= 1e-10:
+        if remaining <= (1e-11 if recovering else 1e-10) or budget < 0.0151:
             break
         uncovered = net.count == 0
         gain = disks @ (net.pop.w * uncovered)
@@ -1351,6 +1672,9 @@ def cover(net, target):
             lengths = np.clip(arrive[order] + 0.00022, 0.0151, distance[i])
             masses = np.cumsum(net.pop.w[h[order]])
             score = (np.minimum(masses, remaining) + 0.035 * np.maximum(0, masses - remaining)) / (lengths + 0.35)**0.94
+            if recovering:
+                score = np.where(lengths <= budget,
+                                 np.minimum(masses, remaining) / (lengths + 0.12), 0.0)
             relative = starts - start
             along = vectors @ unit
             parallel = (sizes >= 0.10) & (np.abs(along) >= 0.94 * sizes)
@@ -1378,6 +1702,8 @@ def cover(net, target):
         if best is None:
             break
         _, i, start, end = best
+        if recovering:
+            budget -= math.dist(start, end)
         a, b, division = runs[nearest[i]]
         t = float(parameter[i])
         if t <= EPS:
@@ -1424,7 +1750,7 @@ def build_network(people, peaks, city=None):
     if real_near is not None and 0 <= real_near < 1:
         target = min(0.99999, real_near + 0.0207)
     target = min(target, float(pop.w.sum()))
-    detour = 1.354 if real_d is None else min(1.358, max(1.000001, real_d - 0.0453))
+    detour = 1.354 if real_d is None else min(1.354, max(1.000001, real_d - 0.0453))
     bridge = 0.020 if real_b is None else max(0, min(0.020, real_b - 0.0152))
     solver = Backbone(p, pop, detour, bridge, target)
     seeds = [start_tree(p, pop, 0.43), start_tree(p, pop, 0.92), start_ring(p)]
@@ -1441,10 +1767,13 @@ def build_network(people, peaks, city=None):
     if weighted:
         _, xy, links = min(weighted, key=lambda item: item[0])
         seeds.append((xy, links))
+    sparse = start_sparse(p, solver)
+    if sparse is not None and not any(sparse[1] == links for _, links in seeds):
+        seeds.append(sparse)
     alternatives = []
     for xy, links in seeds:
         net = solver.augment(Network(pop, xy, links))
-        solver.prune(net)
+        solver.prune(net, passes=2)
         d, b, length, *_ = solver.stats(net.xy, net.links)
         penalty = 4200 * max(0, d - detour) + 18000 * max(0, b / max(EPS, length) - bridge)
         alternatives.append((length + 690 * max(0, target - net.mass) + penalty, net))
@@ -1507,6 +1836,20 @@ def build_network(people, peaks, city=None):
                         and b <= bridge * length + EPS and (violation, length) < best[0]):
                     best = (violation, length), checked
                     net = checked
+    if best[0][0] <= EPS and net.mass >= target - 1e-11:
+        net = solver.drop_and_recover(net, target, max_trials=14)
+        trial = Network(pop, list(net.xy), sorted(net.links))
+        if solver.merge_spurs(trial, target) > 0.0005:
+            solver.polish_geometry(trial, target, 2)
+            solver.prune(trial, target, passes=2)
+            baseline_km = sum(math.dist(net.xy[a], net.xy[b]) for a, b in sorted(net.links))
+            xy, links = planarize(trial.xy, trial.links, k)
+            rounded = [np.array([round(float(x), 9) for x in point]) for point in xy]
+            checked = Network(pop, rounded, links)
+            d, cut, km, *_ = solver.stats(checked.xy, checked.links, cap=detour + EPS)
+            if (km < baseline_km - 0.0005 and checked.mass >= target - 1e-11
+                    and d <= detour + EPS and cut <= bridge * km + EPS):
+                net = checked
     used = sorted(set(range(k)) | {u for e in net.links for u in e})
     indices = {u: i for i, u in enumerate(used)}
     return {
